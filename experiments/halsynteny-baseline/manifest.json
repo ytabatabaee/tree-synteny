@@ -8,6 +8,6 @@
   "ancestor_windows": [100000, 1000000, 10000000],
   "tool": ".hal-env/bin/halSynteny",
   "complete_psl_outputs": false,
-  "blocker": "Complete pairwise halSynteny preprocessing did not finish locally; temporary PSL remained empty.",
-  "continuation": "sbatch experiments/halsynteny-baseline/slurm_halsynteny.sh"
+  "blocker": "No local SLURM and only about 41 GiB free disk; requested 128-GiB per-edge execution is unavailable. Prior local attempts remained zero-byte.",
+  "continuation": "sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036417845.1 && sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036370855.1"
 }

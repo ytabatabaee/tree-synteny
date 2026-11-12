@@ -6,14 +6,9 @@ OUT="${OUT:-halsynteny-output}"
 mkdir -p "$OUT"
 
 run_edge() {
-  local child="$1"; local tmp="$OUT/${child}.psl.tmp"; local final="$OUT/${child}.psl"
-  if [[ -s "$final" ]]; then echo "reusing complete $final"; return; fi
-  rm -f "$tmp"
-  /usr/bin/time -v env PATH="${HAL_ENV:-$PWD/.hal-env/bin}:$PATH" \
-    halSynteny "$HAL" "$tmp" --queryGenome "$child" \
-    --targetGenome PalaeognathaeAnc3 --minBlockSize 1 --maxAnchorDistance 1000
-  [[ -s "$tmp" ]] || { echo "halSynteny produced no complete PSL for $child" >&2; exit 2; }
-  mv "$tmp" "$final"
+  local child="$1"
+  PYTHONPATH=src python scripts/run_halsynteny_edge.py \
+    --hal "$HAL" --child "$child" --parent PalaeognathaeAnc3 --output-dir "$OUT"
 }
 
 run_edge GCF_036417845.1

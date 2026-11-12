@@ -323,3 +323,14 @@ and output size 3.09x for 3.04x more sequence. This is a two-point,
 single-chromosome engineering measurement, not a whole-genome or 100-Mb
 result. Details and compact tables are in `experiments/scalability-100mb/`;
 the multi-GB checkpoints remain under `/tmp` and are not committed.
+
+## 2026-11-12 — real halSynteny execution readiness
+
+The installed HAL v2.2 `halSynteny` executable and expected HAL are present,
+and the direct Anc3 relationships validate. The local host has no `sbatch` or
+`sacct` and only about 41 GiB free disk, so the requested 128-GB, 24-hour
+per-edge execution was not launched. The baseline workflow now has independent
+edge submission scripts, portable wall/CPU/RSS capture, complete-PSL parsing
+before atomic promotion, runtime/chain-statistics tables, and a figures
+placeholder. The precise continuation commands and blocker are in
+`experiments/halsynteny-baseline/REPORT.md`.

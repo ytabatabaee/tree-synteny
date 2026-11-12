@@ -33,6 +33,17 @@ not safely continue unattended. The temporary file was not promoted. The
 remaining blocker is therefore complete halSynteny preprocessing on the 7-GB
 HAL, not parser or downstream reconciliation correctness.
 
+The current host has HAL v2.2 installed but no `sbatch` or `sacct`, and only
+approximately 41 GiB free disk. The requested 128-GB, 24-hour per-edge
+execution cannot be provided safely here. No claim is made that a SLURM job was
+submitted. The exact resource checks were:
+
+```bash
+command -v sbatch       # no result
+command -v sacct        # no result
+df -h /tmp "$PWD"      # approximately 41 GiB available
+```
+
 The installed help confirms `--queryChromosome`, but it restricts the query
 genome chromosome, not an arbitrary ancestral interval. The ancestral interval
 can receive mappings from multiple child chromosomes, so chromosome restriction
@@ -41,17 +52,19 @@ baseline. The supplied workflow defaults to whole-edge runs for that reason.
 
 ## Reproducible continuation
 
-Run locally with a long finite limit or submit:
+Submit the edges independently on a suitable Linux/HPC node:
 
 ```bash
-sbatch experiments/halsynteny-baseline/slurm_halsynteny.sh
+sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036417845.1
+sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036370855.1
 ```
 
-The scripts write `.psl.tmp` first, require a non-empty successful result, then
-rename atomically. `scripts/summarize_halsynteny_psl.py` refuses missing/empty
-PSLs and clips aligned components to 100-kb, 1-Mb, and 10-Mb ancestral windows.
-It reports chain spans separately from aligned component bases and unsupported
-gaps, retaining the parser's chain/component provenance.
+The edge runner writes `.psl.tmp` first, captures wall/CPU/RSS metadata and
+logs, parses the complete PSL before promotion, and only then renames it to
+`.psl`. A nonempty file is not accepted by itself. The existing summarizer
+refuses missing/empty PSLs and clips aligned components to 100-kb, 1-Mb, and
+10-Mb ancestral windows. It reports chain spans separately from aligned
+component bases and unsupported gaps, retaining parser/component provenance.
 
 ## Fair comparison currently possible
 
@@ -67,9 +80,10 @@ uncached comparison is presented here.
 
 ## Next step
 
-Run the provided 24-hour SLURM workflow on a node with enough local storage and
-memory. After both PSLs complete, summarize all three intervals, import the
+Run the provided independent 24-hour SLURM jobs on a node with enough local
+storage and memory. After both PSLs complete, summarize all three intervals, import the
 complete pairwise chains through the existing halSynteny initializer, run the
 same tree-aware reconciliation, and then add the final baseline rows to the
 comparison tables. Until then, the precise blocker is the absence of complete
-pairwise halSynteny PSL outputs.
+pairwise halSynteny PSL outputs because the available host lacks the required
+long-lived, 128-GB-class execution environment.
