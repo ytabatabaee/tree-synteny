@@ -1,5 +1,24 @@
 # halSynteny baseline status
 
+## Coarse-resolution experiment (100-kb / 1-Mb)
+
+The requested coarse run was prepared but **not launched locally**. Its exact
+parameters are `--minBlockSize 100000 --maxAnchorDistance 1000000`; the
+workflow defaults and manifests now record those values. The current host has
+no SLURM scheduler and only approximately 41 GiB free disk, so it cannot safely
+provide the requested 128-GB, 24-hour per-edge execution. No coarse PSL,
+runtime, or chain statistics are claimed. The continuation commands are:
+
+```bash
+sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036417845.1
+sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036370855.1
+```
+
+The edge runner records the exact command, captures wall/CPU/RSS metrics,
+parses the entire PSL before promotion, and atomically renames only validated
+outputs. The blocked coarse summaries are in `runtime-summary.tsv`,
+`coarse-chain-statistics.tsv`, and `regional-chain-statistics.tsv`.
+
 ## Result
 
 A complete Palaeognathae halSynteny baseline was **not obtained locally**.

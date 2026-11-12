@@ -11,4 +11,6 @@ export PATH="${HAL_ENV:-$PWD/.hal-env/bin}:$PATH"
 export PYTHONPATH=src
 exec python scripts/run_halsynteny_edge.py \
   --hal data/cache/palaeognathae/PalaeognathaeAnc0.hal \
-  --child "$child" --parent PalaeognathaeAnc3 --output-dir "${OUT:-halsynteny-output}"
+  --child "$child" --parent PalaeognathaeAnc3 --output-dir "${OUT:-halsynteny-output}" \
+  --min-block-size "${MIN_BLOCK_SIZE:-100000}" \
+  --max-anchor-distance "${MAX_ANCHOR_DISTANCE:-1000000}"

@@ -334,3 +334,14 @@ edge submission scripts, portable wall/CPU/RSS capture, complete-PSL parsing
 before atomic promotion, runtime/chain-statistics tables, and a figures
 placeholder. The precise continuation commands and blocker are in
 `experiments/halsynteny-baseline/REPORT.md`.
+
+## 2026-11-12 — coarse-resolution halSynteny readiness
+
+The primary coarse experiment is configured with `--minBlockSize 100000` and
+`--maxAnchorDistance 1000000`, whole-edge preprocessing, and independent
+per-edge SLURM jobs. It was not launched locally because this host has no
+SLURM scheduler, only about 41 GiB free disk, and cannot satisfy the requested
+128-GB/24-hour edge allocation. No coarse PSL or chain statistics are claimed.
+The exact continuation commands and validation behavior are documented in
+`experiments/halsynteny-baseline/REPORT.md` and
+`docs/HALSYNTENY_BASELINE.md`.

@@ -3,12 +3,15 @@ set -euo pipefail
 
 HAL="${HAL:-data/cache/palaeognathae/PalaeognathaeAnc0.hal}"
 OUT="${OUT:-halsynteny-output}"
+MIN_BLOCK_SIZE="${MIN_BLOCK_SIZE:-100000}"
+MAX_ANCHOR_DISTANCE="${MAX_ANCHOR_DISTANCE:-1000000}"
 mkdir -p "$OUT"
 
 run_edge() {
   local child="$1"
   PYTHONPATH=src python scripts/run_halsynteny_edge.py \
-    --hal "$HAL" --child "$child" --parent PalaeognathaeAnc3 --output-dir "$OUT"
+    --hal "$HAL" --child "$child" --parent PalaeognathaeAnc3 --output-dir "$OUT" \
+    --min-block-size "$MIN_BLOCK_SIZE" --max-anchor-distance "$MAX_ANCHOR_DISTANCE"
 }
 
 run_edge GCF_036417845.1

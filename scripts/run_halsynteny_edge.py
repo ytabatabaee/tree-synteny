@@ -19,6 +19,8 @@ def main() -> int:
     parser.add_argument("--child", required=True)
     parser.add_argument("--parent", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--min-block-size", type=int, default=100_000)
+    parser.add_argument("--max-anchor-distance", type=int, default=1_000_000)
     parser.add_argument("--timeout-seconds", type=int, default=86400)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -32,8 +34,8 @@ def main() -> int:
     temporary.unlink(missing_ok=True)
     command = [
         "halSynteny", str(args.hal), str(temporary), "--queryGenome", args.child,
-        "--targetGenome", args.parent, "--minBlockSize", "1",
-        "--maxAnchorDistance", "1000",
+        "--targetGenome", args.parent, "--minBlockSize", str(args.min_block_size),
+        "--maxAnchorDistance", str(args.max_anchor_distance),
     ]
     started = time.monotonic()
     status = "failed"

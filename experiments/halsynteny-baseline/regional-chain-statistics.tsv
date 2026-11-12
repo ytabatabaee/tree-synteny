@@ -1,3 +1,3 @@
-child	parent	chrom	start	end	status	chains	aligned_bases	mean_span	median_span	n50_span	max_span
-GCF_036417845.1	PalaeognathaeAnc3	PalaeognathaeAnc3refChr301	0	100000	blocked	NA	NA	NA	NA	NA	NA
-GCF_036370855.1	PalaeognathaeAnc3	PalaeognathaeAnc3refChr301	0	100000	blocked	NA	NA	NA	NA	NA	NA
+child	parent	chrom	start	end	minBlockSize	maxAnchorDistance	status	chains	aligned_bases	mean_span	median_span	n50_span	max_span
+GCF_036417845.1	PalaeognathaeAnc3	PalaeognathaeAnc3refChr301	0	10000000	100000	1000000	blocked_before_execution	NA	NA	NA	NA	NA	NA
+GCF_036370855.1	PalaeognathaeAnc3	PalaeognathaeAnc3refChr301	0	10000000	100000	1000000	blocked_before_execution	NA	NA	NA	NA	NA	NA

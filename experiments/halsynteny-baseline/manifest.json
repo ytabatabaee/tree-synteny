@@ -1,13 +1,15 @@
 {
-  "status": "blocked",
+  "status": "coarse_blocked_before_execution",
   "hal": "data/cache/palaeognathae/PalaeognathaeAnc0.hal",
   "sha256": "33d29439caed203523fcb2435328a6fb9f0718d72e52c78f7142c84b406df831",
   "hal_version": "2.2",
   "target_parent": "PalaeognathaeAnc3",
   "children": ["GCF_036417845.1", "GCF_036370855.1"],
   "ancestor_windows": [100000, 1000000, 10000000],
+  "minBlockSize": 100000,
+  "maxAnchorDistance": 1000000,
   "tool": ".hal-env/bin/halSynteny",
   "complete_psl_outputs": false,
-  "blocker": "No local SLURM and only about 41 GiB free disk; requested 128-GiB per-edge execution is unavailable. Prior local attempts remained zero-byte.",
+  "blocker": "No local SLURM and only about 41 GiB free disk; requested 128-GiB per-edge execution is unavailable. Coarse whole-edge execution was not launched locally.",
   "continuation": "sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036417845.1 && sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036370855.1"
 }

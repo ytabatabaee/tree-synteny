@@ -1,3 +1,3 @@
-child	status	wall_seconds	user_seconds	system_seconds	max_rss_kb	output_bytes	error
-GCF_036417845.1	blocked	NA	NA	NA	NA	0	No local 128-GB/24-hour execution environment; prior attempts remained zero-byte
-GCF_036370855.1	blocked	NA	NA	NA	NA	0	No local 128-GB/24-hour execution environment; prior attempts remained zero-byte
+child	minBlockSize	maxAnchorDistance	status	wall_seconds	user_seconds	system_seconds	max_rss_kb	output_bytes	error
+GCF_036417845.1	100000	1000000	blocked_before_execution	NA	NA	NA	NA	0	No local SLURM/128-GB execution environment
+GCF_036370855.1	100000	1000000	blocked_before_execution	NA	NA	NA	NA	0	No local SLURM/128-GB execution environment

@@ -1,5 +1,21 @@
 # halSynteny baseline workflow
 
+## Coarse-resolution run
+
+The current primary experiment uses `--minBlockSize 100000` and
+`--maxAnchorDistance 1000000`, with whole-edge preprocessing. Submit each edge
+independently on a suitable Linux/HPC node:
+
+```bash
+sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036417845.1
+sbatch experiments/halsynteny-baseline/slurm_halsynteny_edge.sh GCF_036370855.1
+```
+
+The local host cannot run this safely: it has no scheduler and only about 41
+GiB free disk, so no coarse PSL statistics are reported. The runner validates
+the entire PSL before atomic promotion; a nonempty file is not accepted as
+complete.
+
 The Palaeognathae Method 1 baseline is separate from the tree-aware native
 extraction results. The HAL is not committed; its input and checksum are in
 `experiments/halsynteny-baseline/manifest.json`.
