@@ -114,6 +114,7 @@ class ParentMappedRun:
         empty = sorted(name for name, value in required.items() if not value.strip())
         unknown_psl_copy = (
             (self.status == "ambiguous" and bool(self.hypothesis_id)) or
+            (self.status in {"ambiguous", "unaligned"} and self.inherited_barrier_status == self.status) or
             (self.status == "duplicated" and (
                 self.inherited_barrier_status == "duplicated" or
                 self.current_edge_barrier_status == "duplicated"

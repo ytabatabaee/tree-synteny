@@ -336,9 +336,9 @@ def test_stale_upward_policy_rejected(tmp_path):
 
 def test_downward_identity_versions_are_explicit():
     assert downward_identity() == {
-        "schema_version": "4",
-        "policy_version": "4",
-        "upward_policy": "local-eligibility-closure-v3",
+        "schema_version": "5",
+        "policy_version": "5",
+        "upward_policy": "local-eligibility-closure-v4",
     }
 
 

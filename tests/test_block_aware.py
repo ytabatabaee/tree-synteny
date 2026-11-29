@@ -239,7 +239,7 @@ def test_implicit_alternative_identity_does_not_follow_component_endpoints():
     normalized = normalize_edge_runs(left)
     subdivided = normalize_edge_runs([part for run in reversed(left) for part in subdivide(run, 100)])
     assert {run.hypothesis_id for run in normalized} == {run.hypothesis_id for run in subdivided}
-    assert all(run.status == "ambiguous" and not run.copy_id for run in subdivided)
+    assert all(not accepted_mapping(run) and run.copy_id == "1" for run in subdivided)
     assert [(b.parent_start, b.parent_end) for b in reconcile_tracks(subdivided, right).blocks] == [
         (0, 100), (1000, 1100),
     ]
@@ -583,9 +583,9 @@ def test_competing_source_subinterval_keeps_unique_flanks_and_exact_multiplicity
                        for row in rows for i in range(row.child_start, row.child_end))
 
     assert pairs(records) == pairs([one, other])
-    assert {(r.child_start, r.child_end) for r in records if r.status == "unique"} == {(0, 4), (7, 10)}
-    assert len({r.hypothesis_id for r in records if r.status == "ambiguous"}) == 2
-    assert all(not r.copy_id for r in records if r.status == "ambiguous")
+    assert {(r.child_start, r.child_end) for r in records if accepted_mapping(r)} == {(0, 4), (7, 10)}
+    assert len({r.hypothesis_id for r in records if not accepted_mapping(r)}) == 2
+    assert {r.copy_id for r in records} == {"1"}
 
 
 def test_saved_leaf_initialization_preserves_original_block_membership(tmp_path):

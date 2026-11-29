@@ -1,16 +1,23 @@
 import json
 from collections import Counter
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_block_aware import edge, occurrence_pairs, reconcile_tracks, rows, run_pairs, subdivide
+from test_psl_piecewise import _psl
 
+from tree_synteny import psl_extract, runner
 from tree_synteny.ancestry import get_descendant_occurrences
+from tree_synteny.block_inputs import normalize_edge_runs
+from tree_synteny.extract import EdgeExtractionResult
 from tree_synteny.io import read_edge_mapping_runs, read_node_blocks, write_edge_mapping_runs
 from tree_synteny.local_evidence import LocalEvidence, apply_placement_conflicts
 from tree_synteny.models import NodeBlock
 from tree_synteny.projection import index_issues
 from tree_synteny.runner import RunTreeConfig, run_tree
+from tree_synteny.utils import accepted_mapping
 
 
 @pytest.mark.parametrize("change", ["sequence", "inversion"])
@@ -34,17 +41,63 @@ def test_unique_returning_tracks_have_separate_locally_clean_segments(change):
     ]
 
 
-def test_return_still_splits_if_intervening_placement_has_a_different_hypothesis():
+@pytest.mark.parametrize("intervening_copy", ["1", "", "2"])
+def test_return_still_splits_if_intervening_placement_has_a_different_hypothesis(intervening_copy):
     left = [
         edge("A", "source", "P", 0, 10, 0),
-        edge("A", "source", "P", 20, 30, 100, target="other", hypothesis="sampling-hypothesis"),
+        edge("A", "source", "P", 20, 30, 100, target="other", hypothesis="sampling-hypothesis",
+             copy=intervening_copy, status="unique" if intervening_copy else "ambiguous"),
         edge("A", "source", "P", 40, 50, 40),
     ]
-    result = reconcile_tracks(left, [])
-    assert [(s.child_start, s.child_end) for s in result.projection_segments if s.parent_chrom == "p"] == [
-        (0, 10), (40, 50),
+    for inputs in (left, normalize_edge_runs(left)):
+        result = reconcile_tracks(inputs, [])
+        expected = [(0, 50)] if intervening_copy == "2" else [(0, 10), (40, 50)]
+        assert [(s.child_start, s.child_end) for s in result.projection_segments if s.parent_chrom == "p"] == expected
+        assert {row.child_block_id for row in result.projection_segments} == {"source"}
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_unknown_copy_competes_on_the_overlap_without_relabeling_the_known_copy(normalize):
+    primary = edge("A", "a", "P", 0, 20, 0)
+    alternative = edge("A", "a", "P", 5, 15, 100, target="other", copy="", status="ambiguous", hypothesis="h")
+    left = (primary, alternative)
+    inputs = normalize_edge_runs(left) if normalize else left
+    expected = Counter(pair for run in left for pair in run_pairs(run))
+    assert Counter(pair for run in inputs for pair in run_pairs(run)) == expected
+    assert {run.copy_id for run in inputs if run.source_anchor_id == primary.source_anchor_id} == {"1"}
+    result = reconcile_tracks(inputs, [edge("B", "b", "P", 0, 20, 0)])
+    assert {(issue.parent_chrom, issue.start, issue.end, issue.copy_id, issue.kind)
+            for issue in result.projection_issues} == {
+        ("p", 5, 15, "1", "competing_placement"), ("other", 100, 110, "", "competing_placement"),
+    }
+    assert [(atom.parent_start, atom.parent_end, atom.classification)
+            for atom in result.atomic_intervals if atom.parent_chrom == "p"] == [
+        (0, 5, "shared_consistent"), (5, 15, "complex"), (15, 20, "shared_consistent"),
     ]
-    assert {row.child_block_id for row in result.projection_segments} == {"source"}
+    clipped = list(apply_placement_conflicts(inputs, index_issues(result.projection_issues)))
+    assert Counter(pair for run in clipped for pair in run_pairs(run)) == expected
+    assert [(run.parent_start, run.parent_end) for run in clipped if accepted_mapping(run)] == [(0, 5), (15, 20)]
+
+
+def test_distinct_established_copies_are_independent_in_both_paths():
+    left = [edge("A", "a", "P", 0, 20, 0), edge("A", "a", "P", 5, 15, 100, target="other", copy="2")]
+    for inputs in (left, normalize_edge_runs(left)):
+        result = reconcile_tracks(inputs, [])
+        assert not result.projection_issues
+        assert {run.copy_id for run in inputs if accepted_mapping(run)} == {"1", "2"}
+        assert occurrence_pairs(result) == Counter(pair for run in left for pair in run_pairs(run))
+
+
+def test_unknown_copy_target_reuse_is_localized_to_the_shared_target_interval():
+    left = [
+        edge("A", "a", "P", 0, 20, 0),
+        edge("A", "a", "P", 30, 40, 5, copy="", status="ambiguous", hypothesis="h"),
+    ]
+    result = reconcile_tracks(left, [])
+    assert {(issue.start, issue.end, issue.copy_id, issue.kind) for issue in result.projection_issues} == {
+        (5, 15, "1", "target_reuse"), (5, 15, "", "target_reuse"),
+    }
+    assert {pair[4] for pair in occurrence_pairs(result)} == {*range(5), *range(15, 20)}
 
 
 def test_order_reversal_is_local_to_the_implicated_projections():
@@ -180,3 +233,110 @@ def test_saved_tree_closes_local_conflicts_and_keeps_families_shard_invariant(tm
         )
         snapshots.append((pieces, rows(final / "families.tsv"), projected))
     assert snapshots[0] == snapshots[1] == snapshots[2]
+
+
+@pytest.mark.parametrize("current_conflict", [False, True])
+def test_runner_localizes_piecewise_inheritance_before_status_and_hypotheses(tmp_path, monkeypatch, current_conflict):
+    tree = tmp_path / "tree.nwk"
+    node_map = tmp_path / "nodes.tsv"
+    tree.write_text("((A,B)N,C)P;\n")
+    node_map.write_text("A\tA\nB\tB\nC\tC\nN\tN\nP\tP\n")
+    seeds = tmp_path / "seeds"
+    seeds.mkdir()
+    (seeds / "leaf_blocks.tsv").write_text(
+        "leaf\tblock_id\tchrom\tstart\tend\tstrand\tcopy_id\tstatus\tsource\n"
+        + "".join(f"{node}\t{node.lower()}\tchrQ\t0\t30\t+\t1\tunique\tfixture\n" for node in "ABC")
+    )
+    mappings = {
+        ("A", "N"): [
+            edge("A", "a", "N", 0, 30, 0, chrom="chrQ", target="chrQ"),
+            edge("A", "a", "N", 10, 20, 100, chrom="chrQ", target="other",
+                 copy="", status="ambiguous", hypothesis="local-alternative"),
+        ],
+        ("B", "N"): [edge("B", "b", "N", 0, 30, 0, chrom="chrQ", target="chrQ")],
+        ("N", "P"): [edge("N", "n", "P", 0, 30, 0, chrom="chrQ", target="p")],
+        ("C", "P"): [edge("C", "c", "P", 0, 30, 0, chrom="chrQ", target="p")],
+    }
+    manifest = tmp_path / "edges.json"
+    descriptors = []
+    for (child, parent), runs in mappings.items():
+        name = f"{child}-{parent}.tsv"
+        write_edge_mapping_runs(tmp_path / name, runs)
+        descriptors.append({"child": child, "parent": parent, "format": "edge-tsv", "path": name})
+    manifest.write_text(json.dumps({"edges": descriptors}))
+
+    native = object.__new__(psl_extract.HalPslPiecewiseExtractor)
+    native.parent_map = {"A": "N", "B": "N", "N": "P", "C": "P"}
+    native.hal_path = tmp_path / "unused.hal"
+    native.hal_liftover = "mock-liftover"
+    monkeypatch.setattr(native, "identity", lambda: {"backend": "mock-piecewise"})
+    monkeypatch.setattr(native, "tool_versions", dict)
+    extract_piecewise = native.extract
+
+    def extract(child, parent, child_genome, parent_genome, blocks, **kwargs):
+        if parent == "N":
+            return EdgeExtractionResult(tuple(mappings[child, parent]), (), "fixture", {}, ())
+        return extract_piecewise(child, parent, child_genome, parent_genome, blocks, **kwargs)
+
+    def captured_psl(command, *, cwd, **kwargs):
+        assert command[0] == "mock-liftover"
+        captured = []
+        for line in (Path(cwd) / "child.bed").read_text().splitlines():
+            chrom, start, end, block, *_ = line.split("\t")
+            if chrom == "chrQ":
+                captured.append(_psl(block, int(start), int(end), int(start), int(end), target="p"))
+                if current_conflict and command[3] == "N":
+                    captured.append(_psl(block, 10, 20, 100, 110, target="additional"))
+        (Path(cwd) / "parent.psl").write_text("\n".join(captured) + "\n")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(native, "extract", extract)
+    monkeypatch.setattr(psl_extract.subprocess, "run", captured_psl)
+    monkeypatch.setattr(runner, "inspect_hal", lambda *args, **kwargs: {"parent_map": native.parent_map})
+    build_extractor = runner._build_extractor
+    monkeypatch.setattr(runner, "_build_extractor", lambda config: native if config.hal else build_extractor(config))
+    accepted_by_backend = []
+    for config in (
+        RunTreeConfig(backend="saved", saved_edges=str(manifest), reconciliation_policy="block-aware"),
+        RunTreeConfig(backend="hal-psl-piecewise", hal=str(native.hal_path), reconciliation_policy="block-aware"),
+    ):
+        out = tmp_path / config.backend
+        run_tree(tree_path=tree, node_map_path=node_map, leaf_blocks=seeds, output_dir=out, config=config)
+        child = next(b for b in read_node_blocks(out / "nodes/N/blocks.tsv") if b.chrom == "chrQ")
+        assert (child.start, child.end, child.mapping_status) == (0, 30, "ambiguous")
+        native_conflict = bool(config.hal and current_conflict)
+        edge_runs = read_edge_mapping_runs(out / "nodes/P/left_edge_runs.tsv")
+        expected_pairs = Counter(("p", pos, pos) for pos in range(30))
+        if native_conflict:
+            expected_pairs.update(("additional", pos, pos + 90) for pos in range(10, 20))
+        for observed in (edge_runs, read_edge_mapping_runs(out / "downward/nodes/N/parent_edge_runs.tsv")):
+            assert Counter(
+                (row.parent_chrom, pos, row.parent_start + (pos - row.child_start))
+                for row in observed for pos in range(row.child_start, row.child_end)
+            ) == expected_pairs
+        accepted = [(r.child_start, r.child_end) for r in edge_runs if accepted_mapping(r)]
+        assert accepted == ([] if native_conflict else [(0, 10), (20, 30)])
+        eligible_support = [r for r in rows(out / "downward/edge_support.tsv")
+                            if r["child_node"] == "N" and r["family_link"] == "yes"]
+        assert sum(int(r["child_end"]) - int(r["child_start"]) for r in eligible_support) == (
+            0 if native_conflict else 20
+        )
+        unresolved = rows(out / "downward/unresolved.tsv")
+        assert sum(int(r["child_end"]) - int(r["child_start"]) for r in unresolved if r["child_node"] == "N") == (
+            40 if native_conflict else 10
+        )
+        if config.hal:
+            if native_conflict:
+                assert all(row.hypothesis_id and row.current_edge_barrier_status == "ambiguous" for row in edge_runs)
+            else:
+                assert {row.hypothesis_id for row in edge_runs} == {""}
+                assert [(row.child_start, row.child_end, row.status) for row in edge_runs] == [
+                    (0, 10, "unique"), (10, 20, "ambiguous"), (20, 30, "unique"),
+                ]
+            provenance = json.loads((out / "nodes/P/left_psl_provenance.json").read_text())
+            primary = next(s for s in provenance["block_states"] if s["child_block_id"] == child.block_id)
+            assert primary["raw_mapping_outcome"] == ("ambiguous" if native_conflict else "unique")
+            assert primary["effective_status"] == "ambiguous"
+        accepted_by_backend.append(accepted)
+    if not current_conflict:
+        assert accepted_by_backend == [[(0, 10), (20, 30)]] * 2

@@ -20,6 +20,12 @@ class Geometry:
     parent_start: int
     parent_end: int
     strand: str
+    copy_id: str
+
+    @property
+    def diagonal(self):
+        offset = self.parent_start - (self.start if self.strand == "+" else -self.end)
+        return self.child_chrom, self.parent_chrom, self.strand, offset
 
     @property
     def direction(self):
@@ -70,12 +76,17 @@ class ProjectionSegment:
     hypothesis_id: str
 
 
-def source_identity(run):
+def source_occurrence(run):
     return (run.child_node, run.source_block_id or run.child_block_id,
-            run.child_occurrence_id, run.copy_id, getattr(run, "species", run.child_node))
+            run.child_occurrence_id, getattr(run, "species", run.child_node))
 
 
-def _canonical_geometry(runs):
+def source_identity(run):
+    node, block, occurrence, species = source_occurrence(run)
+    return node, block, occurrence, run.copy_id, species
+
+
+def _canonical_geometry(runs, copy_id):
     diagonals = defaultdict(list)
     for run in runs:
         offset = run.parent_start - (run.start if run.strand == "+" else -run.end)
@@ -84,7 +95,7 @@ def _canonical_geometry(runs):
     for (child_chrom, parent_chrom, strand, offset), intervals in diagonals.items():
         for lo, hi in union_intervals(intervals):
             p0, p1 = ((lo + offset, hi + offset) if strand == "+" else (offset - hi, offset - lo))
-            result.append(Geometry(child_chrom, lo, hi, parent_chrom, p0, p1, strand))
+            result.append(Geometry(child_chrom, lo, hi, parent_chrom, p0, p1, strand, copy_id))
     return sorted(result)
 
 
@@ -99,16 +110,20 @@ def union_intervals(intervals):
 
 
 def _overlapping_pairs(geometry, chromosome, start, end):
-    active = []
+    active_by_copy = defaultdict(list)
     previous_chrom = None
     for current in sorted(geometry, key=attrgetter(chromosome, start, end)):
         chrom, lo, hi = (getattr(current, name) for name in (chromosome, start, end))
         if chrom != previous_chrom:
-            active = []
-        active = [other for other in active if getattr(other, end) > lo]
-        for other in active:
-            yield other, current, lo, min(hi, getattr(other, end))
-        active.append(current)
+            active_by_copy.clear()
+        compatible = ((active_by_copy[current.copy_id], active_by_copy[""])
+                      if current.copy_id else active_by_copy.values())
+        for track in compatible:
+            track[:] = [other for other in track if getattr(other, end) > lo]
+            for other in track:
+                if other.diagonal != current.diagonal:
+                    yield other, current, lo, min(hi, getattr(other, end))
+        active_by_copy[current.copy_id].append(current)
         previous_chrom = chrom
 
 
@@ -134,33 +149,43 @@ def analyze_projections(records, config):
     originals, placements = defaultdict(list), defaultdict(list)
     for run in records:
         identity = source_identity(run)
-        originals[identity].append(run)
+        originals[source_occurrence(run)].append(run)
         state = (run.status, run.inherited_barrier_status, run.current_edge_barrier_status)
         placements[identity, run.child_block_id, run.chrom, run.hypothesis_id,
                    run.synteny_chain_id, state].append(run)
 
     conflicts = defaultdict(list)
     occupied = {}
-    for identity, runs in originals.items():
-        geometry = _canonical_geometry(runs)
-        for chrom, intervals in groupby(geometry, key=attrgetter("child_chrom")):
-            union = union_intervals((g.start, g.end) for g in intervals)
-            occupied[identity, chrom] = ([lo for lo, _ in union], [hi for _, hi in union])
+    for (node, block, occurrence, species), runs in originals.items():
+        by_copy = defaultdict(list)
+        for run in runs:
+            by_copy[run.copy_id].append(run)
+        geometry_by_copy = {copy: _canonical_geometry(track, copy) for copy, track in by_copy.items()}
+        geometry = sorted(g for track in geometry_by_copy.values() for g in track)
+        identities = {copy: (node, block, occurrence, copy, species) for copy in by_copy}
+        for copy, track in geometry_by_copy.items():
+            # Occupancy can interrupt a compatible track without assigning
+            # the intervening observation to an established copy.
+            compatible = sorted(track + geometry_by_copy.get("", [])) if copy else geometry
+            for chrom, intervals in groupby(compatible, key=attrgetter("child_chrom")):
+                union = union_intervals((g.start, g.end) for g in intervals)
+                occupied[identities[copy], chrom] = ([lo for lo, _ in union], [hi for _, hi in union])
+            for _, stretch in groupby(track, key=lambda g: (g.child_chrom, *g.direction)):
+                for g in _reversed_order(list(stretch)):
+                    conflicts[identities[copy], g.parent_chrom, "order_reversal"].append((g.parent_start, g.parent_end))
         for first, second, lo, hi in _overlapping_pairs(geometry, "child_chrom", "start", "end"):
             for g in (first, second):
-                conflicts[identity, g.parent_chrom, "competing_placement"].append(g.image(lo, hi))
-        for _, second, lo, hi in _overlapping_pairs(geometry, "parent_chrom", "parent_start", "parent_end"):
-            conflicts[identity, second.parent_chrom, "target_reuse"].append((lo, hi))
-        for _, stretch in groupby(geometry, key=lambda g: (g.child_chrom, *g.direction)):
-            for g in _reversed_order(list(stretch)):
-                conflicts[identity, g.parent_chrom, "order_reversal"].append((g.parent_start, g.parent_end))
+                conflicts[identities[g.copy_id], g.parent_chrom, "competing_placement"].append(g.image(lo, hi))
+        for first, second, lo, hi in _overlapping_pairs(geometry, "parent_chrom", "parent_start", "parent_end"):
+            for g in (first, second):
+                conflicts[identities[g.copy_id], g.parent_chrom, "target_reuse"].append((lo, hi))
 
     segments = []
     bounded = config.block_gap_policy == "bounded"
     for key, runs in sorted(placements.items()):
         identity, block_id, child_chrom, hypothesis, _, _ = key
         starts, ends = occupied[identity, child_chrom]
-        geometry = _canonical_geometry(runs)
+        geometry = _canonical_geometry(runs, identity[3])
         first = geometry[0]
         for previous, current in pairwise(geometry):
             parent_gap = current.ordered_parent[0] - previous.ordered_parent[1]

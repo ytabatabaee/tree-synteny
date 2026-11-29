@@ -272,9 +272,13 @@ Cross-chromosome, orientation, and non-monotone-order fragments remain exact
 spatial evidence, while existing reconciliation continuity checks prevent
 merging across their boundaries. Gaps remain uncovered source evidence and
 are not called deletions. Inherited ambiguity or duplication dominates a
-current atomwise unique geometric mapping. This backend establishes a source-aware
-geometric partition only; it does not establish biological copy correspondence
-or `halLiftover` transitivity.
+current atomwise unique geometric mapping on the affected source interval.
+Block-aware traversal applies checkpointed local child evidence to raw PSL
+geometry before assigning effective statuses. Current-edge ambiguity remains
+independent, and an inherited-only ambiguity does not create a current-edge
+hypothesis. Uncovered intervals keep the coarse fallback.
+Biological copy correspondence and liftover transitivity require independent
+evidence.
 
 Every projected run must have length `b-a`. Query gaps, target gaps, and uncovered
 block sequence remain gaps. Exact uncovered source intervals have no invented

@@ -156,8 +156,8 @@ def test_piecewise_identity_has_distinct_schema_and_policy(tmp_path):
     extractor = _extractor(tmp_path, _psl("b", 0, 100, 100, 200))
     identity = extractor.identity()
     assert identity["backend"] == "hal-psl-piecewise"
-    assert identity["edge_schema_version"] == "2"
-    assert identity["status_policy_version"] == "2"
+    assert identity["edge_schema_version"] == "3"
+    assert identity["status_policy_version"] == "3"
 
 
 def test_piecewise_barrier_reaches_merge_decision(tmp_path):

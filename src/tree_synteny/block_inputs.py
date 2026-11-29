@@ -13,7 +13,8 @@ from pathlib import Path
 from .extract import EdgeExtractionResult, ExtractionError, _IntervalIndex, parse_halsynteny_rows
 from .io import read_edge_mapping_runs
 from .models import EdgeMappingRun, UnmappedEdgeEvidence
-from .utils import effective_status, project_interval, sha256_file
+from .projection import source_occurrence, union_intervals
+from .utils import compatible_copies, effective_status, project_interval, sha256_file
 
 
 def stable_id(prefix, value):
@@ -334,7 +335,7 @@ def normalize_edge_runs(runs):
     """Identify competing placements within an occurrence without inventing copies."""
     tracks = defaultdict(list)
     for run in runs:
-        tracks[run.child_block_id, run.child_occurrence_id, run.copy_id, run.child_chrom].append(run)
+        tracks[run.parent_node, source_occurrence(run), run.child_chrom].append(run)
     normalized = []
     for identity, track in tracks.items():
         active = []
@@ -342,28 +343,36 @@ def normalize_edge_runs(runs):
         for run in sorted(track, key=lambda r: (r.child_start, r.child_end, r.source_anchor_id)):
             active = [other for other in active if other.child_end > run.child_start]
             for other in active:
-                if _placement_key(run) != _placement_key(other):
+                if compatible_copies(run.copy_id, other.copy_id) and _placement_key(run) != _placement_key(other):
                     overlap = (max(run.child_start, other.child_start), min(run.child_end, other.child_end))
                     for alternative in (run, other):
                         competing[alternative].append(overlap)
             active.append(run)
         for run in track:
-            overlaps = competing.get(run)
-            if not overlaps or run.hypothesis_id:
+            overlaps = union_intervals(competing.get(run, ()))
+            if not overlaps:
                 normalized.append(namespace_hypothesis(run))
                 continue
             points = sorted({run.child_start, run.child_end, *(x for overlap in overlaps for x in overlap)})
             component = PairedComponent(run.child_chrom, run.child_start, run.child_end, run.parent_chrom,
                                        run.parent_start, run.parent_end, run.strand)
-            hypothesis = stable_id("alternative-", (identity, _placement_key(run)))
+            hypothesis = run.hypothesis_id
+            if not hypothesis and (not run.copy_id or run.status == "unique"):
+                hypothesis = stable_id("alternative-", (identity, run.copy_id, _placement_key(run)))
             for start, end in pairwise(points):
                 pair = component.clip("child", start, end)
                 ambiguous = any(start < hi and lo < end for lo, hi in overlaps)
-                clipped = replace(run, **asdict(pair), source_anchor_id=f"{run.source_anchor_id}:{start}-{end}",
-                                  hypothesis_id=hypothesis if ambiguous else "",
-                                  copy_id="" if ambiguous else run.copy_id,
-                                  status="ambiguous" if ambiguous else run.status,
-                                  raw_mapping_outcome="ambiguous" if ambiguous else run.raw_mapping_outcome)
+                clipped = replace(
+                    run, **asdict(pair),
+                    fragment_id=(run.fragment_id if (start, end) == (run.child_start, run.child_end)
+                                 else f"{run.fragment_id}:{start}-{end}"),
+                    hypothesis_id=hypothesis if ambiguous else run.hypothesis_id,
+                    current_edge_barrier_status="ambiguous" if ambiguous else run.current_edge_barrier_status,
+                    current_edge_barrier_reason=(
+                        run.current_edge_barrier_reason or "competing source placement"
+                        if ambiguous else run.current_edge_barrier_reason
+                    ),
+                )
                 normalized.append(namespace_hypothesis(clipped))
     return tuple(sorted(normalized, key=lambda row: (
         row.parent_chrom, row.parent_start, row.parent_end, row.child_block_id, row.source_anchor_id

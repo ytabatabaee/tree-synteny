@@ -21,6 +21,8 @@ Use one descriptor for every edge in your tree. An `edge-tsv` descriptor accepts
 
 Use `--copy-id-scope local` for edge-local copy labels. Use `--copy-id-scope global` only when corresponding copies across children have been established. Multiple placements of the same interval can be represented by hypothesis IDs instead of copy IDs. Block-aware analysis keeps the supplied hypothesis and observation IDs and scopes them to their original edge and occurrence.
 
+An unknown-copy placement can compete with compatible known tracks from the same original occurrence. Conflicts affect the exact overlapping intervals, and an intervening unknown placement can separate the flanks of a known track. Distinct established copies remain separate. Mapping normalization keeps original copy and anchor labels and records newly detected uncertainty in current-edge barrier fields.
+
 ## Parent-run TSV
 
 Each row describes one child's occurrence and its placement in the parent. The [child A example](../examples/childA.to_parent.tsv) shows the required tab-separated header.
@@ -43,7 +45,7 @@ The working halSynteny baseline uses `--hal-synteny-min-block-size 5000 --hal-sy
 
 The single-node result reports coarse blocks in `*.blocks.tsv` and their size-filtered subset in `*.final_blocks.tsv`. It records exact components in `*.left_mapping_evidence.tsv` and `*.right_mapping_evidence.tsv`, covered atomic intervals in `*.atomic_intervals.tsv`, and segments covered by neither side inside a coarse block in `*.parent_gaps.tsv`. Tree checkpoints record the same evidence in the edge run, atomic interval, conflict, and parent gap tables. The summaries count coarse blocks and atomic evidence intervals separately. Short components remain available for descendant projection even when a block falls below the final size filter.
 
-Tree runs using the block-aware policy finalize automatically. `--downward-refinement` requests finalization for the historical traversal policies. Checkpointed `local_evidence.tsv` records the classification and status of covered atomic intervals. Its eligibility transitions seed boundary closure along with the structural block boundaries. Final pieces use the evidence intersecting their own coordinates. Exact competing placements remain visible and contribute possible rather than guaranteed cuts. Saved mappings can narrow inherited uncertainty where checkpointed spatial evidence establishes the local state. Uncovered regions and explicit inherited statuses retain their conservative scope. Explicit and compact ancestry project through the same component links.
+Tree runs using the block-aware policy finalize automatically. `--downward-refinement` requests finalization for the historical traversal policies. Checkpointed `local_evidence.tsv` records the classification and status of covered atomic intervals. Its eligibility transitions seed boundary closure along with the structural block boundaries. Final pieces use the evidence intersecting their own coordinates. Exact competing placements remain visible and contribute possible rather than guaranteed cuts. Saved mappings and piecewise HAL PSL projection can narrow uncertainty from a coarse child summary where checkpointed spatial evidence establishes local status. The piecewise backend determines current-edge ambiguity independently and generates hypotheses for current-edge alternatives. Uncovered regions and explicit inherited statuses retain their conservative scope. Explicit and compact ancestry project through the same component links.
 
 ## Global output
 

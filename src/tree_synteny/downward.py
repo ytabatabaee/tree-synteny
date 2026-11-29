@@ -24,15 +24,15 @@ from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import index_issues
 from .utils import accepted_mapping, project_interval, sha256_file
 
-DOWNWARD_SCHEMA_VERSION = "4"
-DOWNWARD_POLICY_VERSION = "4"
+DOWNWARD_SCHEMA_VERSION = "5"
+DOWNWARD_POLICY_VERSION = "5"
 
 
 def downward_identity():
     return {
         "schema_version": DOWNWARD_SCHEMA_VERSION,
         "policy_version": DOWNWARD_POLICY_VERSION,
-        "upward_policy": "local-eligibility-closure-v3",
+        "upward_policy": "local-eligibility-closure-v4",
     }
 
 

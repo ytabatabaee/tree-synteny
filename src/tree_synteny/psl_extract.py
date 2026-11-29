@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import pairwise
 from pathlib import Path
 
@@ -15,7 +15,7 @@ from .audit import AuditBlock
 from .extract import EdgeExtractionResult, ExtractionError, HalEdgeExtractor
 from .models import EdgeBlockState, EdgeMappingRun, NodeBlock, UnmappedEdgeEvidence
 from .source_diagnostic import PSL_PARSER_VERSION, classify_source_mapping, read_source_psl
-from .utils import sha256_file
+from .utils import effective_status, sha256_file
 
 BACKEND = "hal-psl-conservative"
 PSL_EDGE_SCHEMA_VERSION = "2"
@@ -168,8 +168,8 @@ class HalPslConservativeExtractor(HalEdgeExtractor):
 
 
 PIECEWISE_BACKEND = "hal-psl-piecewise"
-PIECEWISE_SCHEMA_VERSION = "2"
-PIECEWISE_STATUS_POLICY_VERSION = "2"
+PIECEWISE_SCHEMA_VERSION = "3"
+PIECEWISE_STATUS_POLICY_VERSION = "3"
 
 
 def _component_key(component) -> tuple[object, ...]:
@@ -217,7 +217,8 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
         return identity
 
     def extract(self, child_node_id: str, parent_node_id: str, child_hal_genome: str,
-                parent_hal_genome: str, child_blocks: Iterable[NodeBlock]) -> EdgeExtractionResult:
+                parent_hal_genome: str, child_blocks: Iterable[NodeBlock], *,
+                local_evidence=None) -> EdgeExtractionResult:
         if self.parent_map.get(child_hal_genome) != parent_hal_genome:
             raise ExtractionError(f"not a direct HAL child-to-parent edge: {child_hal_genome}->{parent_hal_genome}")
         blocks = tuple(sorted(child_blocks, key=lambda b: (b.chrom, b.start, b.end, b.block_id)))
@@ -319,13 +320,56 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
             if target_overlap_conflict:
                 current_reason = "current-edge source-disjoint components overlap on one target chromosome"
             if current_reason:
-                state = EdgeBlockState(
-                    state.child_block_id, state.raw_mapping_outcome,
-                    "ambiguous" if current_reason else state.effective_status,
-                    state.inherited_barrier_status, state.inherited_barrier_reason,
-                    state.inherited_mapping_status, state.inherited_classification,
-                    "ambiguous", current_reason,
+                state = replace(
+                    state, effective_status="ambiguous", current_edge_barrier_status="ambiguous",
+                    current_edge_barrier_reason=current_reason,
                 )
+            block_runs = []
+            if components:
+                occurrence_id = f"{child_node_id}:{block.block_id}:piecewise-input"
+                # The coarse child label is a fallback, not raw edge evidence.
+                fallback = replace(block, mapping_status=effective_status(
+                    block.mapping_status, state.inherited_barrier_status,
+                ))
+                raw_status = effective_status(raw_outcome, state.current_edge_barrier_status)
+                for component_index, component in enumerate(components, start=1):
+                    digest = hashlib.sha256(json.dumps(_component_key(component), separators=(",", ":")).encode()).hexdigest()[:24]
+                    source_anchor = f"{occurrence_id}:fragment:{digest}:{component_index:06d}"
+                    run = EdgeMappingRun(
+                        child_node_id, block.block_id, occurrence_id, component.q_name, component.q_start,
+                        component.q_end, parent_node_id, component.t_name, component.t_start, component.t_end,
+                        component.relative_orientation, "", raw_status,
+                        source_anchor, "halLiftover", json.dumps(command), "", component.query_strand,
+                        component.target_strand_explicit or "", component.raw_strand_field, component.psl_line_number,
+                        component.component_order, raw_outcome, "", "", "", f"piece_{digest}_{component_index:06d}",
+                        state.current_edge_barrier_status, state.current_edge_barrier_reason,
+                    )
+                    if local_evidence is None:
+                        pieces = (replace(
+                            run,
+                            inherited_barrier_status=state.inherited_barrier_status,
+                            inherited_barrier_reason=state.inherited_barrier_reason,
+                        ),)
+                    else:
+                        pieces = local_evidence.inherit(run, fallback)
+                    for piece in pieces:
+                        status = effective_status(piece.status, piece.inherited_barrier_status)
+                        hypothesis_status = raw_status if local_evidence is not None else status
+                        block_runs.append(replace(
+                            piece, status=status, copy_id="1" if status == "unique" else "",
+                            hypothesis_id=f"PSLP_{digest}" if hypothesis_status == "ambiguous" else "",
+                        ))
+                if local_evidence is not None:
+                    inherited = effective_status(*(run.inherited_barrier_status for run in block_runs))
+                    state = replace(
+                        state,
+                        effective_status=effective_status(*(run.status for run in block_runs)),
+                        inherited_barrier_status="" if inherited == "unique" else inherited,
+                        inherited_barrier_reason="; ".join(sorted({
+                            run.inherited_barrier_reason for run in block_runs if run.inherited_barrier_reason
+                        })),
+                    )
+                runs.extend(block_runs)
             states.append(state)
             line_numbers = sorted({record.psl_line_number for record in records})
             block_statistics.append({
@@ -359,23 +403,6 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                     f"{child_node_id}:{block.block_id}:piecewise:unaligned", "halLiftover", json.dumps(command),
                     state.raw_mapping_outcome, state.inherited_barrier_status, state.inherited_barrier_reason))
                 continue
-            occurrence_id = f"{child_node_id}:{block.block_id}:piecewise-input"
-            effective_status = state.effective_status
-            for component_index, component in enumerate(components, start=1):
-                digest = hashlib.sha256(json.dumps(_component_key(component), separators=(",", ":")).encode()).hexdigest()[:24]
-                source_anchor = f"{occurrence_id}:fragment:{digest}:{component_index:06d}"
-                hypothesis = ""
-                if effective_status == "ambiguous":
-                    hypothesis = f"PSLP_{digest}"
-                runs.append(EdgeMappingRun(
-                    child_node_id, block.block_id, occurrence_id, component.q_name, component.q_start,
-                    component.q_end, parent_node_id, component.t_name, component.t_start, component.t_end,
-                    component.relative_orientation, "1" if effective_status == "unique" else "", effective_status,
-                    source_anchor, "halLiftover", json.dumps(command), hypothesis, component.query_strand,
-                    component.target_strand_explicit or "", component.raw_strand_field, component.psl_line_number,
-                    component.component_order, state.raw_mapping_outcome, state.inherited_barrier_status,
-                    state.inherited_barrier_reason, "", f"piece_{digest}_{component_index:06d}",
-                    state.current_edge_barrier_status, state.current_edge_barrier_reason))
         raw_counts = {status: sum(state.raw_mapping_outcome == status for state in states)
                       for status in ("unique", "ambiguous", "unaligned")}
         effective_counts = {status: sum(state.effective_status == status for state in states)

@@ -71,7 +71,7 @@ class CheckpointError(RuntimeError):
     """Raised for stale, incomplete, or invalid checkpoint packages."""
 
 
-CHECKPOINT_SCHEMA_VERSION = "0.11.0"
+CHECKPOINT_SCHEMA_VERSION = "0.12.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +210,7 @@ def run_tree(
         if (nodes_dir / node_id / "COMPLETE").exists()
     }
     forced = _forced_nodes(plan, config.force_node)
+    for_block_aware = config.reconciliation_policy == "block-aware"
     reused: list[str] = []
     recomputed: list[str] = []
 
@@ -231,15 +232,14 @@ def run_tree(
         left_result = _extract_child_edge(
             extractor if left_package.manifest.get("kind") == "leaf" else internal_extractor,
             left_package, step.left_child, step.node_id, step.left_hal_genome,
-            step.hal_genome, left_package.blocks
+            step.hal_genome, left_package.blocks, block_aware=for_block_aware,
         )
         right_result = _extract_child_edge(
             extractor if right_package.manifest.get("kind") == "leaf" else internal_extractor,
             right_package, step.right_child, step.node_id, step.right_hal_genome,
-            step.hal_genome, right_package.blocks
+            step.hal_genome, right_package.blocks, block_aware=for_block_aware,
         )
         profile_stages["native_edge_extraction"] += time.perf_counter() - stage_start
-        for_block_aware = config.reconciliation_policy == "block-aware"
         if for_block_aware:
             if config.backend in {"saved", "fake"}:
                 left_result = _inherit_saved_evidence(left_package, left_result)
@@ -533,7 +533,9 @@ def _init_leaf_packages_from_plan(
         _write_leaf_checkpoint(path, tuple(blocks), tuple(node_occurrences), tuple(leaf_occurrences), manifest)
 
 
-def _extract_child_edge(extractor, package, child_node, parent_node, child_genome, parent_genome, blocks):
+def _extract_child_edge(
+    extractor, package, child_node, parent_node, child_genome, parent_genome, blocks, *, block_aware=False,
+):
     if (package.manifest.get("grouped_halsynteny") and package.parent_edge_runs
             and package.manifest.get("parent_node") == parent_node):
         return EdgeExtractionResult(package.parent_edge_runs, (), "halSynteny-leaf",
@@ -552,15 +554,25 @@ def _extract_child_edge(extractor, package, child_node, parent_node, child_genom
     if getattr(extractor, "backend", "") == "saved":
         return extractor.extract(child_node, parent_node, child_genome, parent_genome, blocks,
                                  preserve_supplied=package.manifest.get("saved_block_groups", False))
+    if block_aware:
+        from .psl_extract import HalPslPiecewiseExtractor
+
+        if isinstance(extractor, HalPslPiecewiseExtractor):
+            return extractor.extract(child_node, parent_node, child_genome, parent_genome, blocks,
+                                     local_evidence=_checkpoint_local_evidence(package))
     return extractor.extract(child_node_id=child_node, parent_node_id=parent_node, child_hal_genome=child_genome,
                              parent_hal_genome=parent_genome, child_blocks=blocks)
 
 
-def _inherit_saved_evidence(package, extraction):
+def _checkpoint_local_evidence(package):
     from .local_evidence import LocalEvidence
 
     evidence_path = package.path / "local_evidence.tsv"
-    evidence = LocalEvidence(read_node_blocks(evidence_path) if evidence_path.exists() else ())
+    return LocalEvidence(read_node_blocks(evidence_path) if evidence_path.exists() else ())
+
+
+def _inherit_saved_evidence(package, extraction):
+    evidence = _checkpoint_local_evidence(package)
     blocks = {block.block_id: block for block in package.blocks}
     runs = tuple(piece for run in extraction.runs for piece in evidence.inherit(run, blocks[run.child_block_id]))
     return replace(extraction, runs=runs)
@@ -592,10 +604,12 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
         unmapped_blocks = expected_unmapped_blocks
         if mapped_blocks | unmapped_blocks != input_blocks or mapped_blocks & unmapped_blocks:
             raise CheckpointError(f"{side} mapped/unmapped child blocks do not cover input blocks")
-        occurrences = {(run.child_block_id, run.child_occurrence_id, run.copy_id) for run in extraction.runs}
         status_by_occurrence = {}
         for run in extraction.runs:
-            occurrence = (run.child_block_id, run.child_occurrence_id, run.copy_id)
+            # A PSL record or inherited subinterval does not create a second
+            # input occurrence even if only the clean part has a copy label.
+            occurrence = (run.child_block_id if extraction.block_states is not None
+                          else (run.child_block_id, run.child_occurrence_id, run.copy_id))
             status_by_occurrence[occurrence] = effective_status(
                 status_by_occurrence.get(occurrence, ""), run.status,
                 run.inherited_barrier_status, run.current_edge_barrier_status,
@@ -603,7 +617,7 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
         result.statistics[f"{side}_input_block_count"] = len(input_blocks)
         result.statistics[f"{side}_mapped_child_block_count"] = len(mapped_blocks)
         result.statistics[f"{side}_unmapped_child_block_count"] = len(unmapped_blocks)
-        result.statistics[f"{side}_mapping_occurrence_count"] = len(occurrences)
+        result.statistics[f"{side}_mapping_occurrence_count"] = len(status_by_occurrence)
         result.statistics[f"{side}_mapping_run_count"] = len(extraction.runs)
         result.statistics[f"{side}_psl_hypothesis_count"] = len({
             (run.child_block_id, run.hypothesis_id) for run in extraction.runs if run.hypothesis_id
@@ -614,7 +628,7 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
         }
         result.statistics[f"{side}_mapping_status_counts"]["unaligned"] += len(unmapped_evidence_blocks)
         result.statistics[f"{side}_unmapped_evidence_count"] = len(unmapped_evidence_blocks)
-        side_denominator = len(occurrences) + len(unmapped_evidence_blocks)
+        side_denominator = len(status_by_occurrence) + len(unmapped_evidence_blocks)
         result.statistics[f"{side}_mapping_status_denominator"] = side_denominator
         if sum(result.statistics[f"{side}_mapping_status_counts"].values()) != side_denominator:
             raise CheckpointError(f"{side} mapping status counts do not reconcile with their denominator")
@@ -635,7 +649,8 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
                 raise CheckpointError(f"{side} raw/effective PSL status counts do not reconcile")
             for run in extraction.runs:
                 state = states[run.child_block_id]
-                if run.status != state.effective_status or run.raw_mapping_outcome != state.raw_mapping_outcome:
+                if (status_by_occurrence[run.child_block_id] != state.effective_status
+                        or run.raw_mapping_outcome != state.raw_mapping_outcome):
                     raise CheckpointError(f"{side} PSL run status disagrees with block state")
             for evidence in extraction.unmapped:
                 state = states[evidence.child_block_id]

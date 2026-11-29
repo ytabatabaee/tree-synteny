@@ -30,6 +30,11 @@ def effective_status(*statuses: str) -> str:
     return "unique"
 
 
+def compatible_copies(first: str, second: str) -> bool:
+    """An unknown label can compete with a known copy without becoming that copy."""
+    return not first or not second or first == second
+
+
 def unresolved_mapping(run) -> bool:
     """A mapping hypothesis cannot establish a biological occurrence or a cut."""
     return bool(run.hypothesis_id and run.status != "unique" and not inherited_copy_tracks(run))
