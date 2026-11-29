@@ -4,7 +4,7 @@
 
 Coordinates are zero-based and half-open. Each exact run has equal child and parent lengths. The strand describes the child relative to the parent. PSL and ChainNet import preserve paired components, supplied block membership, and source provenance. For ChainNet, the source chain query is the child and its target is the parent. Use `net_side` to choose which axis the net file indexes. A nested fill has its own identity, containing fill, and gap coordinates.
 
-For a single node, `reconcile-node` accepts `--left-runs` and `--right-runs` as [parent-run TSVs](LEGACY_WORKFLOWS.md). Each side can instead use `--left-source` or `--right-source` with a JSON descriptor. For `run-tree --backend saved --saved-edges edges.json`, use descriptors in an `edges` array. Paths are relative to the descriptor or manifest.
+For a single node, `reconcile-node` accepts `--left-runs` and `--right-runs` as [parent-run TSVs](#parent-run-tsv). Each side can instead use `--left-source` or `--right-source` with a JSON descriptor. For `run-tree --backend saved --saved-edges edges.json`, use descriptors in an `edges` array. Paths are relative to the descriptor or manifest.
 
 ```json
 {
@@ -20,6 +20,18 @@ For a single node, `reconcile-node` accepts `--left-runs` and `--right-runs` as 
 Use one descriptor for every edge in your tree. With `--leaf-init saved`, leaf descriptors need PSL or ChainNet block groupings. With supplied leaf seeds, the saved mapping coordinates are clipped to those seeds. At an internal node, every saved format supplies exact edge mappings and the current node blocks provide the grouping. The original identifiers in an internal edge TSV label input evidence.
 
 Use `--copy-id-scope local` for edge-local copy labels. Use `--copy-id-scope global` only when corresponding copies across children have been established. Multiple placements of the same interval can be represented by hypothesis IDs instead of copy IDs. Hypothesis IDs are namespaced by edge.
+
+## Parent-run TSV
+
+Each row describes one child's occurrence and its placement in the parent. The [child A example](../examples/childA.to_parent.tsv) shows the required tab-separated header.
+
+- Child occurrence and coordinates — `child_node`, `child_block_id`, `child_occurrence_id`, `species`, `chrom`, `start`, `end`
+- Parent placement — `parent_node`, `parent_chrom`, `parent_start`, `parent_end`, `strand`
+- Placement evidence — `copy_id`, `status`, `source_anchor_id`
+
+The status values are `unique`, `duplicated`, `ambiguous`, and `unaligned`. The reader also accepts the historical spelling `unmapped`.
+
+For the separate single-ancestor `build` command, use an [alignment-run TSV](../examples/alignment_runs.tsv). Check it with `tree-synteny validate --runs alignment_runs.tsv` before building.
 
 ## Spans and support
 
@@ -38,4 +50,4 @@ A family definition reflects accepted coordinate correspondence. The output dist
 
 ## Remaining research questions
 
-The block-aware policy makes local grouping decisions under a specified tree and gap limits. Its biological accuracy, ambiguity calibration, and whole-genome scaling require further evaluation. Legacy atom and chaining policies are documented as experimental workflows.
+The block-aware policy makes local grouping decisions under a specified tree and gap limits. Its biological accuracy, ambiguity calibration, and whole-genome scaling require further evaluation.

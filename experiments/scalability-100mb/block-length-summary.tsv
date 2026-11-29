@@ -1,3 +1,0 @@
-run	count	min_bp	q05_bp	q25_bp	median_bp	q75_bp	q95_bp	mean_bp	n50_bp	max_bp	lt10_bp	lt50_bp	lt100_bp	lt1000_bp	ge1000_bp	ge10000_bp	ge100000_bp
-10mb_reference	35338	unknown	unknown	unknown	21	unknown	unknown	282.99	1012	90830	unknown	unknown	unknown	unknown	unknown	unknown	unknown
-30.375mb_secondary	112655	1	1	2	19	334	1272	269.63	960	90830	49986	62017	67646	103848	8807	1	0

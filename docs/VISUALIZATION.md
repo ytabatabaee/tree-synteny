@@ -10,7 +10,8 @@ tree-synteny visualize-run --run-dir pilot-run --node PalaeognathaeAnc0 \
   --chrom chr1 --start 1000000 --end 2000000 --output pilot-run/chr1.html
 ```
 
-The committed synthetic example uses `tests/fixtures/visualization`, which
+Download the [standalone HTML demo](examples/visualization.html) and open it in
+your browser. It uses `tests/fixtures/visualization`, which
 contains parent atoms/blocks, both direct-child mapping tables, node and leaf
 occurrences, all four mapping statuses, merge/conflict records, downward
 lineage, and propagated breakpoints.

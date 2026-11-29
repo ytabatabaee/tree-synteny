@@ -1,6 +1,6 @@
 """Compare exact PSL and chain-overlay evidence on bounded inputs, never a clade.
 
-The real mode reuses the committed 12-block Palaeognathae sample. halSynteny
+The real mode reuses the saved 12-block Palaeognathae sample. halSynteny
 itself is whole-edge (genome-wide); a time budget prevents an unbounded run.
 """
 
@@ -141,13 +141,17 @@ def compare(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--real", action="store_true")
+    parser.add_argument("--archive-dir", type=Path, help="Directory of the saved experiments (required with --real)")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--synteny-timeout", type=int, default=120)
     parser.add_argument("--min-block-size", type=int, default=50)
     parser.add_argument("--max-anchor-distance", type=int, default=1000)
     args = parser.parse_args()
     if args.real:
-        inputs = Path("experiments/psl-conservative/real-edge-pilot-inputs.tsv")
+        if args.archive_dir is None:
+            parser.error("--real requires --archive-dir")
+        pilot_dir = args.archive_dir / "psl-conservative"
+        inputs = pilot_dir / "real-edge-pilot-inputs.tsv"
         with inputs.open() as handle:
             blocks = [
                 NodeBlock(
@@ -160,14 +164,12 @@ def main():
                 for r in csv.DictReader(handle, delimiter="\t")
             ]
         hal = Path("data/cache/palaeognathae/PalaeognathaeAnc0.hal")
-        previous = json.loads(
-            Path("experiments/psl-conservative/real-edge-pilot-summary.json").read_text()
-        )
+        previous = json.loads((pilot_dir / "real-edge-pilot-summary.json").read_text())
         if (
             sha256_file(hal) != previous["hal_sha256"]
             or sha256_file(inputs) != previous["inputs_sha256"]
         ):
-            raise ValueError("HAL/sample checksum differs from the committed bounded pilot")
+            raise ValueError("HAL/sample checksum differs from the saved bounded pilot")
         child, parent = "GCF_028389875.1", "PalaeognathaeAnc2"
     else:
         hal = args.output_dir / "orientation.hal"

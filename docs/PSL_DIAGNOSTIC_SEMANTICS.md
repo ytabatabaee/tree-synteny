@@ -109,10 +109,11 @@ unmapped inputs. Because sampled intervals may overlap, base totals are not
 unique bases across the genome. Aggregate fields are never repeated on
 classification rows. Evidence JSON records raw PSL and sampled-input hashes.
 
-Regenerate these summaries from the existing ignored raw PSL and sampled files:
+If you have a saved Palaeognathae audit with its raw PSL and sampled files,
+regenerate its summaries by passing the audit directory.
 
 ```bash
-python -m scripts.regenerate_palaeognathae_source_diagnostic
+python -m scripts.regenerate_palaeognathae_source_diagnostic --audit-dir /path/to/saved/audit
 ```
 
 This command does not execute HAL, resample, or rerun the BED6 audit. It checks

@@ -1,11 +1,11 @@
 """Reparse the four preserved PSL audits; never execute HAL or the BED6 audit.
 
-Run from the repository root with ``python -m scripts.regenerate_palaeognathae_source_diagnostic``.
 Raw PSL checksums are verified against original provenance; sampled files must
 belong to the original sampling manifest. Their current checksums are recorded.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -37,7 +37,7 @@ def regenerate(audit_dir: Path) -> None:
         blocks = _read_blocks(blocks_path)
         sampling = json.loads((sampled / "sampling-manifest.json").read_text())
         sampled_checksum = sha256_file(blocks_path)
-        if str(blocks_path) not in sampling["outputs"].values():
+        if not any(Path(value).name == blocks_path.name for value in sampling["outputs"].values()):
             raise ValueError(f"sampled input missing from original manifest: {edge}")
         if sampling["identity"]["hal_sha256"] != original["hal_sha256"]:
             raise ValueError(f"sampling and raw HAL identity disagree: {edge}")
@@ -69,5 +69,11 @@ def regenerate(audit_dir: Path) -> None:
     print("Validated 6000 intervals per edge, 1000 per bin; wrote classification and metric tables.")
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit-dir", type=Path, required=True, help="Directory of the saved audit")
+    regenerate(parser.parse_args().audit_dir)
+
+
 if __name__ == "__main__":
-    regenerate(Path("experiments/palaeognathae/audit"))
+    main()

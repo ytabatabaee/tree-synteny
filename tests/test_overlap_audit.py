@@ -1,5 +1,6 @@
 """Independent multiplicity, target overlap and preserved-capture audit checks."""
 
+import gzip
 import json
 from pathlib import Path
 
@@ -124,12 +125,50 @@ def test_discovery_determinism_complete_multiplicity_list_and_integrity(tmp_path
         audit_preserved_psl(root, prefix)
 
 
-def test_committed_portable_evidence_reproduces_compact_reports(tmp_path):
-    repo = Path(__file__).resolve().parents[1]
-    source = repo / "experiments" / "palaeognathae"
-    target = tmp_path / "reports" / "palaeognathae"
-    audit_preserved_psl(source / "audit", target)
-    for suffix in ("json", "edges.tsv", "blocks.tsv", "problematic.tsv", "multiplicity.tsv", "md"):
-        assert Path(f"{target}.{suffix}").read_bytes() == Path(
-            f"{repo}/experiments/psl-overlap/palaeognathae.{suffix}"
+def test_portable_evidence_reproduces_audit_reports(tmp_path):
+    root, raw = capture(tmp_path)
+    missing_edge = {"child_genome": "other", "parent_genome": "parent"}
+    (root / "plan.json").write_text(json.dumps({
+        "edges": [{"child_hal_genome": "other", "parent_hal_genome": "parent"}]
+    }))
+    original_prefix = tmp_path / "original" / "audit"
+    original = audit_preserved_psl(root, original_prefix)
+
+    evidence = root.parent / "evidence"
+    evidence.mkdir()
+    compressed = evidence / f"{raw.name}.gz"
+    compressed.write_bytes(gzip.compress(raw.read_bytes(), mtime=0))
+    sampled = evidence / "child__child__to__parent.blocks.tsv"
+    sampled.write_bytes((raw.parent.parent / "sampled" / sampled.name).read_bytes())
+    (evidence / "manifest.json").write_text(json.dumps({
+        "hal_sha256": "hal",
+        "captures": [{
+            "child_genome": "child",
+            "parent_genome": "parent",
+            "compressed_file": compressed.name,
+            "compressed_sha256": sha256_file(compressed),
+            "raw_sha256": sha256_file(raw),
+            "sampled_file": sampled.name,
+            "sampled_sha256": sha256_file(sampled),
+        }],
+    }))
+
+    prefix = tmp_path / "portable" / "audit"
+    portable = audit_preserved_psl(root, prefix)
+    assert portable["planned_edges_without_psl"] == [missing_edge]
+    assert portable["evidence"][0]["raw_psl"] == compressed.name
+    assert portable["edges"] == original["edges"]
+    assert portable["blocks_with_source_multiplicity"] == original["blocks_with_source_multiplicity"]
+    for suffix in ("edges.tsv", "blocks.tsv", "problematic.tsv", "multiplicity.tsv", "md"):
+        assert Path(f"{prefix}.{suffix}").read_bytes() == Path(
+            f"{original_prefix}.{suffix}"
         ).read_bytes()
+
+    reports = {path.name: path.read_bytes() for path in prefix.parent.iterdir()}
+    assert len(reports) == 6
+    audit_preserved_psl(root, prefix)
+    assert reports == {path.name: path.read_bytes() for path in prefix.parent.iterdir()}
+
+    compressed.write_bytes(gzip.compress(raw.read_bytes() + b"\n", mtime=0))
+    with pytest.raises(ValueError, match="compressed or raw PSL checksum changed"):
+        audit_preserved_psl(root, prefix)

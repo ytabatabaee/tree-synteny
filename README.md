@@ -55,4 +55,4 @@ The run writes per-node checkpoints under `pilot-output/nodes/`. The finalized `
 - [Input formats, reconciliation, and global exports](docs/RECONCILIATION.md)
 - [Architecture](docs/ARCHITECTURE.md) and [checkpoint formats](docs/CHECKPOINT_SCHEMA.md)
 - [HAL extraction](docs/HAL_EXTRACTION.md) and [halSynteny consistency](docs/HALSYNTENY_CONSISTENCY.md)
-- [Migration, experimental workflows, and audit history](docs/MIGRATION.md)
+- [Visualization](docs/VISUALIZATION.md), [audit workflow](docs/REAL_DATA_AUDIT.md), and [testing](docs/TESTING.md)

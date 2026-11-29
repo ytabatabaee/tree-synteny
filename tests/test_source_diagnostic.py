@@ -165,27 +165,42 @@ def test_captured_real_hal_records_are_canonical():
     assert not any(row["classification"] == "invalid_or_ambiguous" for row in rows)
 
 
-def test_committed_compact_summary_schema_and_reconciliation():
-    from collections import defaultdict
-    from pathlib import Path
+def test_length_bin_summaries_reconcile_with_edge_totals():
+    _, short_record = parse_psl_record(
+        psl(block="short", sizes=(20,), qstarts=(0,), tstarts=(100,)), 1
+    )
+    _, long_record = parse_psl_record(psl(block="long"), 2)
+    short_rows = [classify_source_mapping(AuditBlock("short", "chr1", 0, 20), [short_record])]
+    long_rows = [
+        classify_source_mapping(AuditBlock("long", "chr1", 0, 40), [long_record]),
+        classify_source_mapping(AuditBlock("unmapped", "chr1", 0, 40), []),
+    ]
+    summary = {"edge": "child->parent", "scope": "leaf"}
+    short_classes, short_metrics = summarize_source_rows(
+        short_rows, **summary, length_bin="1-20", expected_interval_count=1
+    )
+    long_classes, long_metrics = summarize_source_rows(
+        long_rows, **summary, length_bin="21-40", expected_interval_count=2
+    )
+    edge_classes, edge_metrics = summarize_source_rows(
+        short_rows + long_rows, **summary, length_bin="all", expected_interval_count=3
+    )
 
-    audit = Path(__file__).resolve().parents[1] / "experiments" / "palaeognathae" / "audit"
-    for suffix, expected_count in (("edge", 6000), ("bin", 1000)):
-        totals = defaultdict(int)
-        fractions = defaultdict(float)
-        with (audit / f"palaeognathae-source-aware-by-{suffix}.tsv").open() as handle:
-            for row in csv.DictReader(handle, delimiter="\t"):
-                assert set(row) == {"edge", "scope", "length_bin", "classification", "count", "fraction"}
-                assert row["classification"] in CLASSIFICATIONS
-                key = row["edge"], row["length_bin"]
-                totals[key] += int(row["count"])
-                fractions[key] += float(row["fraction"])
-        with (audit / f"palaeognathae-source-aware-metrics-by-{suffix}.tsv").open() as handle:
-            metrics = list(csv.DictReader(handle, delimiter="\t"))
-        assert len(metrics) == len(totals) == (4 if suffix == "edge" else 24)
-        for row in metrics:
-            key = row["edge"], row["length_bin"]
-            assert totals[key] == int(row["input_interval_count"]) == expected_count
-            assert fractions[key] == pytest.approx(1)
-            assert sum(int(row[f"intervals_with_{n}_psl_record" + ("s" if n == "multiple" else "")]) for n in ("zero", "one", "multiple")) == expected_count
-            assert int(row["mapped_source_bases"]) + int(row["uncovered_source_bases"]) == int(row["input_source_bases"])
+    for classifications in (short_classes, long_classes, edge_classes):
+        assert [row["classification"] for row in classifications] == list(CLASSIFICATIONS)
+        assert sum(row["fraction"] for row in classifications) == pytest.approx(1)
+    for short, long, edge in zip(short_classes, long_classes, edge_classes):
+        assert edge["count"] == short["count"] + long["count"]
+        assert edge["fraction"] == pytest.approx(edge["count"] / 3)
+    for field, expected in {
+        "input_interval_count": 3,
+        "psl_record_count": 2,
+        "component_count": 3,
+        "input_source_bases": 100,
+        "mapped_source_bases": 40,
+        "uncovered_source_bases": 60,
+        "intervals_with_zero_psl_record": 1,
+        "intervals_with_one_psl_record": 2,
+        "intervals_with_multiple_psl_records": 0,
+    }.items():
+        assert edge_metrics[field] == short_metrics[field] + long_metrics[field] == expected

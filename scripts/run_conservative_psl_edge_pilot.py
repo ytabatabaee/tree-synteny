@@ -5,6 +5,7 @@ No download, resampling, or bottom-up real-data reconstruction is performed.
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 from collections import Counter
@@ -17,7 +18,10 @@ from tree_synteny.utils import sha256_file
 
 
 def main() -> None:
-    audit = Path("experiments/palaeognathae/audit/results-all-direct")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive-dir", type=Path, required=True, help="Directory of the saved experiments")
+    archive = parser.parse_args().archive_dir
+    audit = archive / "palaeognathae/audit/results-all-direct"
     child, parent = "GCF_028389875.1", "PalaeognathaeAnc2"
     original = audit / "source-aware" / f"{child}-to-{parent}.summary.tsv"
     groups = {"one_record": [], "multiple_records": [], "unmapped": []}
@@ -42,7 +46,7 @@ def main() -> None:
     write_edge_mapping_runs(output / "edge_runs.tsv", result.runs)
     write_unmapped_edge_evidence(output / "unaligned.tsv", result.unmapped)
     outcomes = json.loads(dict(result.artifacts)["psl_provenance.json"])["outcomes"]
-    compact = Path("experiments/psl-conservative")
+    compact = archive / "psl-conservative"
     compact.mkdir(parents=True, exist_ok=True)
     inputs = compact / "real-edge-pilot-inputs.tsv"
     with inputs.open("w") as handle:

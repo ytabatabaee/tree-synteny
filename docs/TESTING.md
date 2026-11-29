@@ -32,9 +32,7 @@ the production checkpoint tables and can be run without HAL binaries. They
 verify adjacent collinear segments merge under `segment-chaining`, while
 orientation, chromosome, ambiguity, and duplication barriers remain separate.
 Native tests additionally cover nested/overlapping interval queries,
-reverse-strand projection, unsorted records, and boundary-only contacts. The
-native benchmark and cache/invocation measurements are recorded in
-`experiments/native-segments/REPORT.md`.
+reverse-strand projection, unsorted records, and boundary-only contacts.
 
 The controlled four-leaf HAL fixture is generated from committed MAFs by
 `tests/fixtures/native_chaining_hal/build_native_chaining_hal.sh`. Its HAL test
@@ -55,10 +53,9 @@ translocations, and gapped opposite-orientation continuation. Native HAL tests
 also verify the direct `halAlignedExtract --viewParentCoords` strand and
 coordinate interpretation.
 
-Scalability runs can enable low-overhead stage profiling with
+Scalability runs can enable stage profiling with
 `run-tree --profile --profile-output profile.json`. The profile records stage
-wall times and macOS peak RSS; benchmark tables and completed 10-Mb results are
-in `experiments/scalability-10mb/`.
+wall times and macOS peak RSS.
 
 `tests/test_native_index.py` covers child- and parent-coordinate overlap
 queries, identity metadata, and interrupted-build cleanup. The index builder is
@@ -81,11 +78,4 @@ or output directories.
 
 Compact-mode tests cover reverse-strand projection, selected-leaf filtering,
 unsupported-gap preservation, and equivalence with explicit leaf
-occurrences. Real compact benchmarks use the same native indexed HAL inputs as
-the legacy runs and are recorded under `experiments/compact-ancestry-10mb/`.
-
-The Method 1/Method 3 comparison is reproducible without large artifacts:
-run `scripts/analyze_fragmentation.py` against a completed Method 3 node
-checkpoint and `scripts/plot_fragmentation.py` for bounded SVG views. Complete
-halSynteny outputs are a prerequisite for Method 1 quality statistics; an
-interrupted or zero-byte PSL is a blocker, not a passing fixture.
+occurrences.

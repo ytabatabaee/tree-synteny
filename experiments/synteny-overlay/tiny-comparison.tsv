@@ -1,3 +1,0 @@
-ambiguous_or_unresolved_alternative_blocks	backend	chain_boundary_rejections	component_run_count	covered_source_bases	effective_counts	inherited_duplicated_blocks	input_blocks	mapped_blocks	multiple_chromosome_blocks	multiple_orientation_blocks	one_sided_resulting_blocks	raw_counts	uncovered_source_bases	unique_effective_blocks	unmapped_blocks
-2	hal-psl-conservative	0	12	120	"{""ambiguous"": 2, ""duplicated"": 0, ""unaligned"": 1, ""unique"": 3}"	0	6	5	1	1	7	"{""ambiguous"": 2, ""unaligned"": 1, ""unique"": 3}"	20	3	1
-0	hal-synteny-overlay	3	12	120	"{""ambiguous"": 0, ""duplicated"": 0, ""unaligned"": 1, ""unique"": 5}"	0	6	5	1	1	7	"{""ambiguous"": 0, ""unaligned"": 1, ""unique"": 5}"	20	5	1

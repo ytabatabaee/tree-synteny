@@ -35,12 +35,11 @@ Homepage = "https://github.com/ytabatabaee/tree-synteny"
 Issues = "https://github.com/ytabatabaee/tree-synteny/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tree_synteny", "src/hal_multisynteny"]
+packages = ["src/tree_synteny"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
   "/data/cache/",
-  "/experiments/**/results*/",
 ]
 
 [tool.pytest.ini_options]

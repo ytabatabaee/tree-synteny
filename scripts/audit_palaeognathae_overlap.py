@@ -7,8 +7,8 @@ from tree_synteny.overlap_audit import audit_preserved_psl
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--audit-dir", default="experiments/palaeognathae/audit")
-    parser.add_argument("--output-prefix", default="experiments/psl-overlap/palaeognathae")
+    parser.add_argument("--audit-dir", required=True, help="Directory of the saved audit")
+    parser.add_argument("--output-prefix", required=True, help="Path prefix for the generated reports")
     args = parser.parse_args()
     result = audit_preserved_psl(args.audit_dir, args.output_prefix)
     print(
