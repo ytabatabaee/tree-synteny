@@ -20,8 +20,8 @@ from .io import (
 )
 from .utils import accepted_mapping, project_interval, sha256_file
 
-DOWNWARD_SCHEMA_VERSION = "2"
-DOWNWARD_POLICY_VERSION = "2"
+DOWNWARD_SCHEMA_VERSION = "3"
+DOWNWARD_POLICY_VERSION = "3"
 
 
 def downward_identity():
@@ -506,7 +506,10 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
             clipped = _clip_runs(edges[node, child], child_pieces, child_lineage)
             writers[f"nodes/{child}/parent_edge_runs.tsv"] = lambda p, rows=clipped: write_edge_mapping_runs(p, rows)
     minimum = packages[plan.root.node_id].manifest.get("parameters", {}).get("min_block_length", 1)
-    writers.update(family_writers(packages, refinements, edges, node_order, minimum))
+    writers.update(family_writers(
+        packages, refinements, edges, node_order, minimum,
+        block_aware=common_identity.get("reconciliation_policy") == "block-aware",
+    ))
 
     writers["statistics.json"] = lambda p: p.write_text(
         json.dumps(node_rows, sort_keys=True, indent=2) + "\n"

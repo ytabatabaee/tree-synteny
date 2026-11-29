@@ -11,7 +11,7 @@ from .ancestry import AncestryReader, clip_leaf, finalized_checkpoint, project_l
 from .block_inputs import PairedComponent, stable_id
 from .extract import _IntervalIndex
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
-from .reconcile import ReconciledOccurrence
+from .reconcile import CONFLICT_REASONS, ReconciledOccurrence
 from .utils import accepted_mapping
 
 
@@ -27,7 +27,29 @@ def _rows(path):
         yield from csv.DictReader(stream, delimiter="\t")
 
 
-def family_writers(packages, refinements, edges, node_order, min_length):
+def _children_share_support(candidates):
+    """Find exact interval overlap between child pieces of one coarse parent."""
+    children = {child for _, _, child, _ in candidates}
+    if len(children) < 2:
+        return True
+    representatives = {child: child for child in children}
+
+    def find(child):
+        while representatives[child] != child:
+            representatives[child] = representatives[representatives[child]]
+            child = representatives[child]
+        return child
+
+    furthest_end, furthest_child = -1, None
+    for start, end, child, _ in sorted(candidates, key=lambda candidate: candidate[:3]):
+        if start < furthest_end:
+            representatives[find(child)] = find(furthest_child)
+        if end > furthest_end:
+            furthest_end, furthest_child = end, child
+    return len({find(child) for child in children}) == 1
+
+
+def family_writers(packages, refinements, edges, node_order, min_length, *, block_aware=False):
     """Build family equivalence from connected accepted correspondences."""
     pieces, origins = {}, {}
     by_origin, by_parent_chrom = defaultdict(list), defaultdict(list)
@@ -51,6 +73,7 @@ def family_writers(packages, refinements, edges, node_order, min_length):
         return piece
 
     support, unresolved = [], []
+    candidates_by_parent = defaultdict(list)
     fields = tuple(EdgeMappingRun.__dataclass_fields__)
     support_fields = ("parent_piece_id", "child_piece_id", "family_link", *fields)
     for (_parent, _child), runs in sorted(edges.items()):
@@ -73,18 +96,35 @@ def family_writers(packages, refinements, edges, node_order, min_length):
                 for parent in parents:
                     exact = clipped.clip("parent", parent.start, parent.end)
                     a, b = (parent.node, parent.block_id), (child.node, child.block_id)
-                    # A concrete track is usable even when other tracks at the
-                    # same locus have unresolved evidence. Those tracks have no link.
                     family_link = parent.classification not in {
                         "duplication_conflict", "orientation_conflict", "order_conflict",
                     }
+                    if block_aware:
+                        # A coarse conflict region can hold competing exact
+                        # tracks without establishing their equivalence.
+                        family_link = all(
+                            piece.classification not in CONFLICT_REASONS
+                            and piece.mapping_status not in {"ambiguous", "unaligned"}
+                            for piece in (parent, child)
+                        )
+                    row = {
+                        "parent_piece_id": a[1], "child_piece_id": b[1],
+                        "family_link": "yes" if family_link else "no",
+                        **asdict(run), **asdict(exact),
+                    }
+                    support.append(row)
                     if family_link:
-                        x, y = find(a), find(b)
-                        if x != y:
-                            representatives[max(x, y)] = min(x, y)
-                    row = asdict(run)
-                    row.update(asdict(exact))
-                    support.append({"parent_piece_id": a[1], "child_piece_id": b[1], "family_link": "yes" if family_link else "no", **row})
+                        candidates_by_parent[a].append((exact.parent_start, exact.parent_end, b, row))
+
+    for parent, candidates in candidates_by_parent.items():
+        if block_aware and not _children_share_support(candidates):
+            for _, _, _, row in candidates:
+                row["family_link"] = "no"
+            continue
+        for _, _, child, _ in candidates:
+            x, y = find(parent), find(child)
+            if x != y:
+                representatives[max(x, y)] = min(x, y)
 
     members = defaultdict(list)
     for key in sorted(pieces):

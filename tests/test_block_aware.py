@@ -2,6 +2,7 @@ import csv
 import json
 from collections import Counter
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,9 +12,17 @@ from tree_synteny.block_inputs import normalize_edge_runs, read_source
 from tree_synteny.cli import main
 from tree_synteny.downward import close_boundary_partitions
 from tree_synteny.families import export_descendants
-from tree_synteny.io import read_leaf_occurrences, read_node_blocks, write_edge_mapping_runs
+from tree_synteny.io import (
+    read_leaf_occurrences,
+    read_node_blocks,
+    read_parent_runs,
+    write_edge_mapping_runs,
+)
 from tree_synteny.models import EdgeMappingRun, NodeBlock
-from tree_synteny.runner import RunTreeConfig, run_tree
+from tree_synteny.reconcile import ReconcileConfig, reconcile_node
+from tree_synteny.runner import CheckpointError, RunTreeConfig, run_tree
+from tree_synteny.source_diagnostic import read_source_psl
+from tree_synteny.utils import accepted_mapping
 
 
 def rows(path):
@@ -78,6 +87,390 @@ def edge(child, block, parent, c0, c1, p0, *, chrom="q", target="p", strand="+",
                           p0, p0 + c1 - c0, strand, copy, status,
                           f"{child}/{block}/{chrom}/{c0}/{target}/{p0}/{copy}",
                           hypothesis_id=hypothesis)
+
+
+def subdivide(run, count):
+    length = run.parent_end - run.parent_start
+    assert 1 <= count <= length
+    for index in range(count):
+        begin, end = index * length // count, (index + 1) * length // count
+        width = end - begin
+        parent_start = run.parent_start + begin
+        child_start = run.child_start + begin if run.strand == "+" else run.child_end - end
+        yield replace(run, child_start=child_start, child_end=child_start + width,
+                      parent_start=parent_start, parent_end=parent_start + width,
+                      source_anchor_id=f"{run.source_anchor_id}:{index}")
+
+
+def reconcile_tracks(left, right, **config):
+    return reconcile_node(
+        [run.to_parent_mapped_run() for run in left], [run.to_parent_mapped_run() for run in right],
+        parent_node="P", left_node="A", right_node="B",
+        config=ReconcileConfig(block_aware=True, **config),
+    )
+
+
+def coordinate_pairs(node, chrom, c0, c1, target, p0, p1, strand, copy, status):
+    for p in range(p0, p1):
+        c = c0 + p - p0 if strand == "+" else c1 - 1 - (p - p0)
+        yield node, chrom, c, target, p, strand, copy, status
+
+
+def run_pairs(run, p0=None, p1=None):
+    return (
+        pair for pair in coordinate_pairs(run.child_node, run.child_chrom, run.child_start,
+            run.child_end, run.parent_chrom, run.parent_start, run.parent_end, run.strand,
+            run.copy_id, run.status)
+        if (p0 is None or pair[4] >= p0) and (p1 is None or pair[4] < p1)
+    )
+
+
+def occurrence_pairs(result):
+    return Counter(pair for row in result.occurrences for pair in coordinate_pairs(
+        row.child_node, row.chrom, row.start, row.end, row.anc_chrom, row.anc_start,
+        row.anc_end, row.strand, row.copy_id, row.status))
+
+
+def stable_tracks(classification, strand):
+    first = edge("A", "a", "P", 100, 200, 0, strand=strand)
+    second = edge("B", "b", "P", 0, 100, 0)
+    if classification == "duplication_conflict":
+        other_copy = edge("A", "a", "P", 300, 400, 0, strand=strand,
+                          occurrence="copy-two", copy="2", status="duplicated")
+        return [first, other_copy], [second]
+    if classification in {"ambiguous", "complex"}:
+        first = replace(first, status="ambiguous", copy_id="", hypothesis_id="first")
+        alternative = replace(first, child_start=300, child_end=400, hypothesis_id="second",
+                              source_anchor_id="alternative")
+        if classification == "ambiguous":
+            second = replace(second, status="ambiguous", copy_id="", hypothesis_id="right")
+        return [first, alternative], [second]
+    if classification == "inherited_duplication":
+        return [replace(first, status="duplicated", copy_id="", hypothesis_id="inherited",
+                        raw_mapping_outcome="unique", inherited_barrier_status="duplicated",
+                        inherited_barrier_reason="descendant duplication")], [second]
+    return [first], [second]
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+@pytest.mark.parametrize("kind", [
+    "shared_consistent", "duplication_conflict", "ambiguous", "complex", "inherited_duplication",
+])
+def test_stable_topology_is_invariant_to_component_subdivision(kind, strand):
+    original_left, original_right = stable_tracks(kind, strand)
+    originals = original_left + original_right
+    expected_pairs = Counter(pair for run in originals for pair in run_pairs(run))
+    expected_occurrences = Counter(pair for run in originals if accepted_mapping(run) for pair in run_pairs(run))
+    classification = "duplication_conflict" if kind == "inherited_duplication" else kind
+    for n in (1, 2, 10, 100):
+        for left_count, right_count in sorted({(n, 1), (1, n), (n, n)}):
+            left = [part for track in original_left for part in subdivide(track, left_count)]
+            right = [part for track in original_right for part in subdivide(track, right_count)]
+            result = reconcile_tracks(left, right)
+            assert result == reconcile_tracks(list(reversed(left)), list(reversed(right)))
+            assert [(b.parent_start, b.parent_end, b.classification) for b in result.blocks] == [
+                (0, 100, classification),
+            ]
+            assert result.statistics["coarse_parent_blocks"] == 1
+            assert result.statistics["covered_atomic_intervals"] == len(result.atomic_intervals) == n
+            assert len(result.final_blocks) == 1
+            assert len(result.conflicts) == (0 if kind == "shared_consistent" else n)
+            assert {row.resolution for row in result.conflicts} <= {"unresolved"}
+            records = {run.source_anchor_id: run for run in left + right}
+            assert Counter(
+                pair
+                for atom in result.atomic_intervals
+                for anchor in (atom.left_record_ids + "," + atom.right_record_ids).strip(",").split(",")
+                for pair in run_pairs(records[anchor], atom.parent_start, atom.parent_end)
+            ) == expected_pairs
+            assert occurrence_pairs(result) == expected_occurrences
+            assert Counter(row.source_anchor_id for row in result.occurrences) == Counter(
+                run.source_anchor_id for run in left + right if accepted_mapping(run)
+            )
+
+
+@pytest.mark.parametrize("change", [
+    "child_chromosome", "parent_chromosome", "orientation", "order", "block", "occurrence",
+    "copy", "hypothesis", "inherited_state", "track_entry_exit",
+])
+def test_structural_changes_survive_subdivision(change):
+    first = edge("A", "a", "P", 100, 150, 0)
+    second = edge("A", "a", "P", 150, 200, 50)
+    right = edge("B", "b", "P", 0, 100, 0)
+    changes = {
+        "child_chromosome": {"child_chrom": "other-child"},
+        "parent_chromosome": {"parent_chrom": "other-parent"},
+        "orientation": {"strand": "-"},
+        "order": {"child_start": 0, "child_end": 50},
+        "block": {"child_block_id": "other-block"},
+        "occurrence": {"child_occurrence_id": "other-occurrence"},
+        "copy": {"copy_id": "2"},
+        "hypothesis": {"hypothesis_id": "h2", "status": "ambiguous", "copy_id": ""},
+        "inherited_state": {"inherited_barrier_status": "duplicated", "status": "duplicated"},
+        "track_entry_exit": {},
+    }
+    second = replace(second, **changes[change])
+    if change == "hypothesis":
+        first = replace(first, status="ambiguous", copy_id="", hypothesis_id="h1")
+    left = [first, second]
+    if change == "track_entry_exit":
+        left.append(edge("A", "a", "P", 300, 350, 25, occurrence="other", copy="2", status="duplicated"))
+    coarse = reconcile_tracks(left, [right])
+    fine = reconcile_tracks(
+        [part for row in reversed(left) for part in subdivide(row, 10)],
+        list(reversed(list(subdivide(right, 100)))),
+    )
+    expected = [("p", 0, 50), ("p", 50, 100)]
+    if change == "parent_chromosome":
+        expected.insert(0, ("other-parent", 50, 100))
+    if change == "track_entry_exit":
+        expected = [("p", 0, 25), ("p", 25, 75), ("p", 75, 100)]
+    for result in (coarse, fine):
+        assert [(b.parent_chrom, b.parent_start, b.parent_end) for b in result.blocks] == expected
+    assert occurrence_pairs(coarse) == occurrence_pairs(fine)
+
+
+def test_implicit_alternative_identity_does_not_follow_component_endpoints():
+    left = [
+        edge("A", "a", "P", 0, 100, 0),
+        edge("A", "a", "P", 0, 100, 1000),
+    ]
+    right = [edge("B", "b", "P", 0, 100, 0)]
+    normalized = normalize_edge_runs(left)
+    subdivided = normalize_edge_runs([part for run in reversed(left) for part in subdivide(run, 100)])
+    assert {run.hypothesis_id for run in normalized} == {run.hypothesis_id for run in subdivided}
+    assert all(run.status == "ambiguous" and not run.copy_id for run in subdivided)
+    assert [(b.parent_start, b.parent_end) for b in reconcile_tracks(subdivided, right).blocks] == [
+        (0, 100), (1000, 1100),
+    ]
+
+
+def test_chain_net_internal_gap_is_only_refined_when_requested(tmp_path):
+    for child in ("A", "B"):
+        (tmp_path / f"{child}.chain").write_text(
+            f"chain 100 p 20000 + 100 9180 {child} 20000 + 0 9080 1\n40 9000 9000\n40\n"
+        )
+        (tmp_path / f"{child}.net").write_text(
+            f"net {child} 20000\n fill 0 9080 p + 100 9080 id 1 ali 80 type top\n"
+        )
+        (tmp_path / f"{child}.json").write_text(json.dumps({
+            "format": "chain-net", "path": f"{child}.net", "chains": f"{child}.chain",
+        }))
+    commands = [
+        "reconcile-node", "--parent-node", "P", "--left-node", "A", "--right-node", "B",
+        "--left-source", str(tmp_path / "A.json"), "--right-source", str(tmp_path / "B.json"),
+        "--max-merge-gap", "5000", "--max-child-gap", "5000",
+    ]
+    for policy, blocks in (("inherited", [("100", "9180")]),
+                           ("bounded", [("100", "140"), ("9140", "9180")])):
+        prefix = tmp_path / policy
+        options = ["--block-gap-policy", policy] if policy == "bounded" else []
+        assert main([*commands, "--output-prefix", str(prefix), *options]) == 0
+        assert [(r["parent_start"], r["parent_end"]) for r in rows(prefix.with_suffix(".blocks.tsv"))] == blocks
+        assert {(r["anc_start"], r["anc_end"]) for r in rows(prefix.with_suffix(".occurrences.tsv"))} == {
+            ("100", "140"), ("9140", "9180"),
+        }
+        assert len(rows(prefix.with_suffix(".left_mapping_evidence.tsv"))) == 2
+        assert [
+            (row["parent_start"], row["parent_end"]) for row in rows(prefix.with_suffix(".parent_gaps.tsv"))
+        ] == ([("140", "9140")] if policy == "inherited" else [])
+        summary = json.loads(prefix.with_suffix(".summary.json").read_text())
+        assert summary["parameters"]["block_gap_policy"] == policy
+        assert summary["counts"]["coarse_blocks"] == len(blocks)
+        assert summary["counts"]["atomic_intervals"] == 2
+
+
+def test_global_copy_mismatch_stays_unresolved_across_components():
+    left = edge("A", "a", "P", 0, 100, 0, copy="known-A")
+    right = edge("B", "b", "P", 0, 100, 0, copy="known-B")
+    result = reconcile_tracks(list(subdivide(left, 10)), [right], copy_id_scope="global")
+    assert len(result.blocks) == 1
+    assert result.blocks[0].classification == "duplication_conflict"
+    assert {row.conflict_type for row in result.conflicts} == {"duplication_conflict"}
+    assert {row.copy_id for row in result.occurrences} == {"known-A", "known-B"}
+
+
+def test_child_gap_limit_is_independent_of_the_parent_gap_limit():
+    left = [edge("A", "a", "P", 0, 20, 0), edge("A", "a", "P", 8020, 8040, 20)]
+    right = [edge("B", "b", "P", 0, 40, 0)]
+    assert len(reconcile_tracks(left, right).blocks) == 1
+    result = reconcile_tracks(left, right, block_gap_policy="bounded", max_merge_gap=10000, max_child_gap=5000)
+    assert [(b.parent_start, b.parent_end) for b in result.blocks] == [(0, 20), (20, 40)]
+
+
+def test_temporary_gap_does_not_drop_the_inherited_duplication_barrier():
+    (track,), right = stable_tracks("inherited_duplication", "-")
+    left = [
+        replace(track, child_start=170, parent_end=30, source_anchor_id="before-gap"),
+        replace(track, child_end=130, parent_start=70, source_anchor_id="after-gap"),
+    ]
+    result = reconcile_tracks(left, right)
+    block, = result.blocks
+    assert (block.parent_start, block.parent_end, block.classification) == (0, 100, "duplication_conflict")
+    assert [(atom.parent_start, atom.parent_end, atom.classification) for atom in result.atomic_intervals] == [
+        (0, 30, "duplication_conflict"), (30, 70, "right_only"), (70, 100, "duplication_conflict"),
+    ]
+    assert [(row.anc_start, row.anc_end, row.status, row.copy_id)
+            for row in result.occurrences if row.child_side == "left"] == [
+        (0, 30, "duplicated", ""), (70, 100, "duplicated", ""),
+    ]
+    assert not result.parent_gaps
+
+
+@pytest.mark.parametrize(("fixture", "components", "chromosomes"), [
+    ("anc3_chr1026.psl", 96, 1),
+    ("chromosome_switch.psl", 9, 2),
+])
+def test_saved_capture_preserves_structural_splits_and_exact_evidence(fixture, components, chromosomes):
+    capture = Path(__file__).parent / "fixtures" / "block_aware" / fixture
+    left = [
+        edge("A", block, "P", pair.q_start, pair.q_end, pair.t_start,
+             chrom=pair.q_name, target=pair.t_name, strand=pair.relative_orientation)
+        for block, records in read_source_psl(capture).items()
+        for record in records for pair in record.components
+    ]
+    assert len(left) == components
+    result = reconcile_tracks(left, [])
+    subdivided = reconcile_tracks([
+        piece for run in reversed(left)
+        for piece in subdivide(run, min(run.parent_end - run.parent_start, 3))
+    ], [])
+    assert len({block.parent_chrom for block in result.blocks}) == chromosomes
+    coarse = [(b.parent_chrom, b.parent_start, b.parent_end, b.classification) for b in result.blocks]
+    assert coarse == [(b.parent_chrom, b.parent_start, b.parent_end, b.classification)
+                      for b in subdivided.blocks]
+    assert 1 < len(result.blocks) < len(result.atomic_intervals) < len(subdivided.atomic_intervals)
+    assert occurrence_pairs(result) == occurrence_pairs(subdivided) == Counter(
+        pair for run in left for pair in run_pairs(run)
+    )
+
+
+def test_saved_parent_runs_keep_distinct_copy_tracks():
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    left = read_parent_runs(examples / "childA.to_parent.tsv")
+    right = read_parent_runs(examples / "childB.to_parent.tsv")
+    result = reconcile_node(left, right, parent_node="avianAncestor", left_node="childA", right_node="childB")
+    duplicate = next(block for block in result.blocks if block.classification == "duplication_conflict")
+    assert (duplicate.parent_start, duplicate.parent_end) == (5300, 5400)
+    assert {(row.chrom, row.start, row.end, row.copy_id) for row in result.occurrences
+            if row.block_id == duplicate.block_id and row.child_side == "left"} == {
+        ("chr7", 2000, 2100, "1"), ("chr9", 3000, 3100, "2"),
+    }
+
+
+def test_duplicate_exact_evidence_preserves_component_multiplicity():
+    left = edge("A", "a", "P", 0, 100, 0)
+    repeated = replace(left, source_anchor_id="second-observation")
+    result = reconcile_tracks(list(subdivide(left, 10)) + [repeated], [])
+    assert len(result.blocks) == 1
+    assert occurrence_pairs(result) == Counter(pair for run in (left, repeated) for pair in run_pairs(run))
+
+
+@pytest.mark.parametrize("kind", ["duplication_conflict", "complex", "disjoint_support"])
+def test_coarse_groups_keep_exact_links_without_unsupported_family_equivalence(tmp_path, kind):
+    tree, node_map = tmp_path / "tree", tmp_path / "node-map"
+    tree.write_text("(A,B)P;\n")
+    node_map.write_text("A\tA\nB\tB\nP\tP\n")
+    seeds = tmp_path / "seeds"
+    seeds.mkdir()
+    (seeds / "leaf_blocks.tsv").write_text(
+        "leaf\tblock_id\tchrom\tstart\tend\tstrand\tcopy_id\tstatus\tsource\n"
+        "A\ta\tq\t0\t400\t+\t1\tunique\tseed\n"
+        "B\tb\tq\t0\t120\t+\t1\tunique\tseed\n"
+    )
+    if kind == "disjoint_support":
+        left = [edge("A", "a", "P", 0, 10, 0), edge("A", "a", "P", 90, 100, 90)]
+        right = [edge("B", "b", "P", 20, 30, 20), edge("B", "b", "P", 110, 120, 110)]
+        region = (20, 100)
+    else:
+        originals, sibling = stable_tracks(kind, "-")
+        left = [part for run in originals for part in subdivide(run, 10)]
+        right = list(subdivide(sibling[0], 2))
+        region = (0, 100)
+    manifest = tmp_path / "edges.json"
+    manifest.write_text(json.dumps({"edges": [
+        {"child": child, "parent": "P", "format": "edge-tsv", "path": f"{child}.tsv"}
+        for child in ("A", "B")
+    ]}))
+    for child, runs in (("A", left), ("B", right)):
+        write_edge_mapping_runs(tmp_path / f"{child}.tsv", list(reversed(runs)))
+    config = RunTreeConfig(backend="saved", saved_edges=str(manifest), reconciliation_policy="block-aware")
+    snapshots = []
+    for compact in (False, True):
+        out = tmp_path / ("compact" if compact else "explicit")
+        args = {"tree_path": tree, "node_map_path": node_map, "leaf_blocks": seeds, "output_dir": out}
+        run_tree(**args, config=replace(config, compact_ancestry=compact))
+        stats = json.loads((out / "nodes/P/summary.json").read_text())["node_statistics"]
+        if kind != "disjoint_support":
+            assert stats["coarse_parent_blocks"] == 1
+            assert stats["covered_atomic_intervals"] == 10
+        root_piece = next(block for block in read_node_blocks(out / "downward/nodes/P/blocks.tsv")
+                          if (block.start, block.end) == region)
+        output = get_descendant_occurrences(out, "P", root_piece.block_id)
+        assert Counter(pair for row in output for pair in coordinate_pairs(
+            row["leaf"], row["chrom"], row["start"], row["end"], row["node_chrom"], row["node_start"],
+            row["node_end"], row["strand"], row["copy_id"], row["status"]
+            if kind != "complex" else "unique")) == Counter(
+                pair for run in left + right if accepted_mapping(run) for pair in run_pairs(run, *region)
+            )
+        if kind == "complex":
+            assert {row["status"] for row in output} == {"ambiguous"}
+        if not compact:
+            explicit = read_leaf_occurrences(out / "downward/nodes/P/leaf_occurrences.tsv")
+            assert Counter(tuple(row.values()) for row in output) == Counter(
+                tuple(asdict(row).values()) for row in explicit if row.block_id == root_piece.block_id
+            )
+        supported = [r for r in rows(out / "downward/edge_support.tsv")
+                     if r["parent_piece_id"] == root_piece.block_id]
+        assert supported and {r["family_link"] for r in supported} == {"no"}
+        for support in supported:
+            start, end = int(support["parent_start"]), int(support["parent_end"])
+            assert any(
+                run.child_node == support["child_node"] and run.parent_start <= start < end <= run.parent_end
+                for run in left + right
+            )
+        unresolved = rows(out / "downward/unresolved.tsv")
+        assert len(unresolved) == (len(left) if kind == "complex" else 0)
+        assert all(row["hypothesis_id"] and not row["copy_id"] for row in unresolved)
+        output_path = out / "descendants.tsv"
+        export_descendants(out, output_path)
+        assert not any(row["piece_id"] == root_piece.block_id for row in rows(output_path))
+        snapshots.append((output, (out / "downward/families.tsv").read_bytes(), output_path.read_bytes()))
+    assert snapshots[0] == snapshots[1]
+
+
+def test_block_gap_policy_and_checkpoint_schema_control_resume(tmp_path):
+    examples = Path(__file__).resolve().parents[1] / "examples/pilot_tree"
+    out = tmp_path / "run"
+    command = [
+        "run-tree", "--tree", str(examples / "pilot.nwk"), "--node-map", str(examples / "node-map.tsv"),
+        "--leaf-blocks", str(examples / "leaf-blocks"), "--backend", "fake",
+        "--fake-mappings", str(examples / "fake-edge-mappings.tsv"), "--output-dir", str(out),
+        "--max-merge-gap", "5000", "--max-child-gap", "5000",
+    ]
+    assert main(command) == 0
+    summary = json.loads((out / "run-summary.json").read_text())
+    assert summary["identity"]["block_gap_policy"] == "inherited"
+    assert summary["identity"]["max_merge_gap"] == summary["identity"]["max_child_gap"] == 5000
+    assert main([*command, "--resume"]) == 0
+    with pytest.raises(CheckpointError, match="stale checkpoint"):
+        run_tree(tree_path=examples / "pilot.nwk", node_map_path=examples / "node-map.tsv",
+                 leaf_blocks=examples / "leaf-blocks", output_dir=out,
+                 config=RunTreeConfig(backend="fake", fake_mappings=str(examples / "fake-edge-mappings.tsv"),
+                                      reconciliation_policy="block-aware", block_gap_policy="bounded",
+                                      max_merge_gap=5000, max_child_gap=5000, resume=True))
+    node_manifest = next((out / "nodes").glob("*/manifest.json"))
+    old_manifest = json.loads(node_manifest.read_text())
+    old_manifest["schema_version"] = "0.9.0"
+    node_manifest.write_text(json.dumps(old_manifest))
+    with pytest.raises(ValueError, match="incompatible ancestry checkpoint schema"):
+        get_descendant_occurrences(out, old_manifest["node_id"], "example")
+    finalized_manifest = out / "downward/manifest.json"
+    old_manifest = json.loads(finalized_manifest.read_text())
+    old_manifest["schema_version"] = "2"
+    finalized_manifest.write_text(json.dumps(old_manifest))
+    with pytest.raises(ValueError, match="incompatible finalized checkpoint schema"):
+        export_descendants(out, tmp_path / "descendants.tsv")
 
 
 def test_boundary_closure_on_a_second_accepted_copy_image():

@@ -25,6 +25,7 @@ from .reconcile import (
     ConflictRecord,
     MergeDecision,
     ParentBlock,
+    ParentGap,
     ProvenanceRecord,
     ReconciledOccurrence,
 )
@@ -420,7 +421,7 @@ def read_leaf_seed_blocks(path: str | Path) -> list[dict[str, str]]:
 
 
 def validate_parent_runs(
-    records: list[ParentMappedRun], parent_node: str | None = None
+    records: list[ParentMappedRun], parent_node: str | None = None, *, block_aware: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Return fatal errors and warnings that require scientific review."""
     errors: list[str] = []
@@ -439,7 +440,7 @@ def validate_parent_runs(
         key = (record.child_node, record.child_block_id, record.child_occurrence_id)
         occurrence_copies.setdefault(key, set()).add(record.copy_id)
     incompatible = sorted(key for key, copies in occurrence_copies.items() if len(copies) > 1)
-    if incompatible:
+    if incompatible and not block_aware:
         errors.append("child occurrence identity is associated with incompatible copy IDs")
 
     ordered = sorted(
@@ -550,6 +551,10 @@ def write_provenance(path: str | Path, records: Iterable[ProvenanceRecord]) -> N
 
 def write_conflicts(path: str | Path, records: Iterable[ConflictRecord]) -> None:
     _write_dataclasses(path, records, list(ConflictRecord.__dataclass_fields__))
+
+
+def write_parent_gaps(path: str | Path, records: Iterable[ParentGap]) -> None:
+    _write_dataclasses(path, records, list(ParentGap.__dataclass_fields__))
 
 
 def write_node_blocks(path: str | Path, records: Iterable[NodeBlock]) -> None:

@@ -31,6 +31,8 @@ Use `tree-synteny run-tree` with a rooted binary Newick tree, a node-to-genome t
 
 Use `tree-synteny reconcile-node` to compare two child block sets at a single parent. The input can be exact run tables or saved-source descriptors. The copy scope defaults to local copy IDs. A global copy scope is available for inputs that establish copy correspondence across children.
 
+Block-aware runs preserve compatible grouping within supplied blocks by default. To refine large internal gaps, use `--block-gap-policy bounded` with `--max-merge-gap` and `--max-child-gap`. The run reports coarse blocks separately from the exact alignment evidence.
+
 ## Example
 
 From the repository root, reconcile the bundled four-leaf tree. The stored mappings include both forward and reverse projections.

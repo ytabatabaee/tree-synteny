@@ -243,10 +243,11 @@ class SavedEdgeExtractor:
 
     backend = "saved"
 
-    def __init__(self, path):
+    def __init__(self, path, *, preserve_occurrences=False):
         path = Path(path)
         self.datasets = {}
         self.identity = {}
+        self.preserve_occurrences = preserve_occurrences
         for spec in json.loads(path.read_text())["edges"]:
             child, parent = spec["child"], spec["parent"]
             if (child, parent) in self.datasets:
@@ -287,11 +288,16 @@ class SavedEdgeExtractor:
                                        row.parent_start, row.parent_end, row.strand).clip("child", block.start, block.end)
                 preserve = preserve_supplied and row.child_block_id == block.block_id
                 status = effective_status(block.mapping_status, row.status)
+                occurrence = f"{block.block_id}:{row.copy_id or 'unresolved'}"
+                if preserve:
+                    occurrence = row.child_occurrence_id
+                elif self.preserve_occurrences:
+                    occurrence = stable_id("occurrence-", (block.block_id, row.child_block_id,
+                                                           row.child_occurrence_id))
                 projected.append(replace(
                     row, child_block_id=block.block_id, child_start=pair.child_start,
                     child_end=pair.child_end, parent_start=pair.parent_start, parent_end=pair.parent_end,
-                    child_occurrence_id=(row.child_occurrence_id if preserve else
-                                         f"{block.block_id}:{row.copy_id or 'unresolved'}"),
+                    child_occurrence_id=occurrence,
                     status=status, copy_id="" if row.hypothesis_id and status != "unique" else row.copy_id,
                     source_anchor_id=stable_id("anchor-", (block.block_id, row.source_anchor_id, asdict(pair))),
                 ))
@@ -309,23 +315,25 @@ def namespace_hypothesis(run):
     return run if run.hypothesis_id.startswith(prefix) else replace(run, hypothesis_id=prefix + run.hypothesis_id)
 
 
+def _placement_key(run):
+    offset = (run.parent_start - run.child_start if run.strand == "+"
+              else run.parent_start + run.child_end)
+    return run.parent_chrom, run.strand, offset
+
+
 def normalize_edge_runs(runs):
     """Identify competing placements within an occurrence without inventing copies."""
     tracks = defaultdict(list)
     for run in runs:
         tracks[run.child_block_id, run.child_occurrence_id, run.copy_id, run.child_chrom].append(run)
     normalized = []
-    for track in tracks.values():
+    for identity, track in tracks.items():
         active = []
         competing = defaultdict(list)
         for run in sorted(track, key=lambda r: (r.child_start, r.child_end, r.source_anchor_id)):
             active = [other for other in active if other.child_end > run.child_start]
             for other in active:
-                offset = (run.parent_start - run.child_start if run.strand == "+"
-                          else run.parent_start + run.child_end)
-                previous_offset = (other.parent_start - other.child_start if other.strand == "+"
-                                   else other.parent_start + other.child_end)
-                if (run.parent_chrom, run.strand, offset) != (other.parent_chrom, other.strand, previous_offset):
+                if _placement_key(run) != _placement_key(other):
                     overlap = (max(run.child_start, other.child_start), min(run.child_end, other.child_end))
                     for alternative in (run, other):
                         competing[alternative].append(overlap)
@@ -338,8 +346,7 @@ def normalize_edge_runs(runs):
             points = sorted({run.child_start, run.child_end, *(x for overlap in overlaps for x in overlap)})
             component = PairedComponent(run.child_chrom, run.child_start, run.child_end, run.parent_chrom,
                                        run.parent_start, run.parent_end, run.strand)
-            placement = list(asdict(component).values())
-            hypothesis = stable_id("alternative-", placement)
+            hypothesis = stable_id("alternative-", (identity, _placement_key(run)))
             for start, end in pairwise(points):
                 pair = component.clip("child", start, end)
                 ambiguous = any(start < hi and lo < end for lo, hi in overlaps)

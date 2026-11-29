@@ -41,6 +41,7 @@ from .io import (
     write_node_occurrences,
     write_node_statistics,
     write_parent_blocks,
+    write_parent_gaps,
     write_provenance,
     write_reconciled_occurrences,
     write_summary,
@@ -53,7 +54,13 @@ from .models import (
     NodeBlockOccurrence,
     UnmappedEdgeEvidence,
 )
-from .reconcile import ReconcileConfig, ReconciledOccurrence, reconcile_node
+from .reconcile import (
+    BLOCK_AWARE_SEMANTICS,
+    BLOCK_GAP_POLICIES,
+    ReconcileConfig,
+    ReconciledOccurrence,
+    reconcile_node,
+)
 from .tree import TraversalPlan, build_traversal_plan
 from .utils import sha256_file
 
@@ -62,7 +69,7 @@ class CheckpointError(RuntimeError):
     """Raised for stale, incomplete, or invalid checkpoint packages."""
 
 
-CHECKPOINT_SCHEMA_VERSION = "0.9.0"
+CHECKPOINT_SCHEMA_VERSION = "0.10.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,10 +113,15 @@ class RunTreeConfig:
     profile: bool = False
     profile_output: str | None = None
     compact_ancestry: bool = False
+    block_gap_policy: str = "inherited"
 
     def __post_init__(self):
         if self.reconciliation_policy not in {"block-aware", "common-refinement", "segment-chaining", "anchor-chaining"}:
             raise ValueError("reconciliation_policy must be block-aware, common-refinement, segment-chaining, or anchor-chaining")
+        if self.block_gap_policy not in BLOCK_GAP_POLICIES:
+            raise ValueError(f"block_gap_policy must be one of {list(BLOCK_GAP_POLICIES)}")
+        if self.block_gap_policy == "bounded" and self.reconciliation_policy != "block-aware":
+            raise ValueError("bounded block gap policy requires block-aware reconciliation")
         region = (self.region_chrom, self.region_start, self.region_end)
         if any(value is not None for value in region) and not (
             self.region_chrom and self.region_start is not None and self.region_end is not None and
@@ -251,6 +263,7 @@ def run_tree(
                 segment_chaining=config.reconciliation_policy == "segment-chaining",
                 anchor_chaining=config.reconciliation_policy == "anchor-chaining",
                 block_aware=config.reconciliation_policy == "block-aware",
+                block_gap_policy=config.block_gap_policy,
                 guide_tree_id=plan.tree_sha256,
             ),
             profile=profile_stages if config.profile else None,
@@ -832,6 +845,8 @@ def _write_internal_checkpoint(
         "right_unmapped_edge_evidence.tsv": lambda p: write_unmapped_edge_evidence(p, right_unmapped),
         "summary.json": lambda p: write_summary(p, {"version": __version__, "blocks": len(blocks), "leaf_occurrences": len(leaf_occurrences), "ancestry_links": len(result.occurrences), "compact_ancestry": compact_ancestry, "conflicts": len(result.conflicts), "unmapped_edge_evidence": len(left_unmapped) + len(right_unmapped), "node_statistics": result.statistics or {}, "merge_rejection_counts": (result.statistics or {}).get("merge_rejection_counts", {})}),
     }
+    if manifest["parameters"]["reconciliation_policy"] == "block-aware":
+        writers["parent_gaps.tsv"] = lambda p: write_parent_gaps(p, result.parent_gaps)
     if compact_ancestry:
         writers["boundary_events.tsv"] = lambda p: _write_boundary_events(p, blocks)
     writers.update({name: (lambda p, value=content: p.write_text(value, encoding="utf-8"))
@@ -929,9 +944,16 @@ def _run_identity(
         "backend": config.backend,
         "fake_mapping_sha256": sha256_file(config.fake_mappings) if config.fake_mappings else "",
         "saved_manifest_sha256": sha256_file(config.saved_edges) if config.saved_edges else "",
-        "reconciliation_semantics": "paired-block-membership-v1",
+        "reconciliation_semantics": (BLOCK_AWARE_SEMANTICS if config.reconciliation_policy == "block-aware"
+                                     else "paired-block-membership-v1"),
         "reconciliation_policy": config.reconciliation_policy,
     }
+    if config.reconciliation_policy == "block-aware":
+        identity.update(
+            block_gap_policy=config.block_gap_policy,
+            max_merge_gap=config.max_merge_gap,
+            max_child_gap=config.max_child_gap,
+        )
     from .downward import downward_identity
     identity["downward"] = downward_identity()
     if hal_info is not None:
@@ -970,6 +992,7 @@ def _parameters(config: RunTreeConfig, plan: TraversalPlan, identity: dict[str, 
         "max_merge_gap": config.max_merge_gap,
         "max_child_gap": config.max_child_gap,
         "gap_tolerant": config.gap_tolerant,
+        "block_gap_policy": config.block_gap_policy,
         "copy_id_scope": config.copy_id_scope,
         "leaf_init": config.leaf_init,
         "hal_synteny_min_block_size": config.hal_synteny_min_block_size,
@@ -1078,7 +1101,9 @@ def _build_extractor(config: RunTreeConfig, cache_dir: str | Path | None = None)
         from .block_inputs import SavedEdgeExtractor
         if not config.saved_edges:
             raise CheckpointError("--saved-edges is required with --backend saved")
-        return SavedEdgeExtractor(config.saved_edges)
+        return SavedEdgeExtractor(
+            config.saved_edges, preserve_occurrences=config.reconciliation_policy == "block-aware",
+        )
     if config.backend == "fake":
         if not config.fake_mappings:
             raise CheckpointError("--fake-mappings is required for the fake backend")

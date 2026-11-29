@@ -30,11 +30,19 @@ from .io import (
     write_conflicts,
     write_occurrences,
     write_parent_blocks,
+    write_parent_gaps,
+    write_parent_runs,
     write_provenance,
     write_reconciled_occurrences,
     write_summary,
 )
-from .reconcile import ReconcileConfig, checksum, reconcile_node
+from .reconcile import (
+    BLOCK_AWARE_SEMANTICS,
+    BLOCK_GAP_POLICIES,
+    ReconcileConfig,
+    checksum,
+    reconcile_node,
+)
 from .runner import RunTreeConfig, init_leaf_packages, run_tree
 from .source_diagnostic import source_aware_liftover
 from .tree import build_traversal_plan
@@ -115,7 +123,7 @@ def _reconcile(args: argparse.Namespace) -> int:
     left, left_sources = read_side("left", args.left_node)
     right, right_sources = read_side("right", args.right_node)
     for label, records in (("left", left), ("right", right)):
-        errors, warnings = validate_parent_runs(records, args.parent_node)
+        errors, warnings = validate_parent_runs(records, args.parent_node, block_aware=True)
         if errors:
             raise ValueError(f"{label} input: {'; '.join(errors)}")
         for warning in warnings:
@@ -129,6 +137,7 @@ def _reconcile(args: argparse.Namespace) -> int:
         copy_id_scope=args.copy_id_scope,
         guide_tree_id=args.guide_tree_id,
         block_aware=True,
+        block_gap_policy=args.block_gap_policy,
     )
     result = reconcile_node(
         left,
@@ -147,6 +156,9 @@ def _reconcile(args: argparse.Namespace) -> int:
         "atomic_intervals": Path(f"{prefix}.atomic_intervals.tsv"),
         "provenance": Path(f"{prefix}.provenance.tsv"),
         "conflicts": Path(f"{prefix}.conflicts.tsv"),
+        "parent_gaps": Path(f"{prefix}.parent_gaps.tsv"),
+        "left_mapping_evidence": Path(f"{prefix}.left_mapping_evidence.tsv"),
+        "right_mapping_evidence": Path(f"{prefix}.right_mapping_evidence.tsv"),
         "summary": Path(f"{prefix}.summary.json"),
     }
     write_parent_blocks(paths["blocks"], result.blocks)
@@ -155,6 +167,9 @@ def _reconcile(args: argparse.Namespace) -> int:
     write_atomic_intervals(paths["atomic_intervals"], result.atomic_intervals)
     write_provenance(paths["provenance"], result.provenance)
     write_conflicts(paths["conflicts"], result.conflicts)
+    write_parent_gaps(paths["parent_gaps"], result.parent_gaps)
+    write_parent_runs(paths["left_mapping_evidence"], sorted(left, key=lambda run: run.record_id))
+    write_parent_runs(paths["right_mapping_evidence"], sorted(right, key=lambda run: run.record_id))
 
     class_counts = Counter(atom.classification for atom in result.atomic_intervals)
     class_bp: dict[str, int] = defaultdict(int)
@@ -183,6 +198,8 @@ def _reconcile(args: argparse.Namespace) -> int:
                 "max_merge_gap": args.max_merge_gap,
                 "max_child_gap": args.max_child_gap,
                 "gap_tolerant": args.gap_tolerant,
+                "block_gap_policy": args.block_gap_policy,
+                "reconciliation_semantics": BLOCK_AWARE_SEMANTICS,
                 "copy_id_scope": args.copy_id_scope,
             },
             "input_checksums": {
@@ -195,6 +212,8 @@ def _reconcile(args: argparse.Namespace) -> int:
                 "left_input_records": len(left),
                 "right_input_records": len(right),
                 "blocks": len(result.blocks),
+                "coarse_blocks": len(result.blocks),
+                "uncovered_parent_gaps": len(result.parent_gaps),
                 "occurrences": len(result.occurrences),
                 "atomic_intervals": len(result.atomic_intervals),
                 "retained_atomic_intervals": sum(
@@ -214,7 +233,8 @@ def _reconcile(args: argparse.Namespace) -> int:
         },
     )
     print(
-        f"wrote {len(result.blocks)} blocks, {len(result.occurrences)} occurrences, "
+        f"wrote {len(result.blocks)} coarse blocks, {len(result.atomic_intervals)} atomic evidence intervals, "
+        f"{len(result.occurrences)} occurrences, "
         f"and {len(result.conflicts)} conflicts"
     )
     return 0
@@ -280,6 +300,7 @@ def _run_tree(args: argparse.Namespace) -> int:
             close_unmerged_threshold=args.close_unmerged_threshold,
             downward_refinement=args.downward_refinement,
             reconciliation_policy=args.reconciliation_policy,
+            block_gap_policy=args.block_gap_policy,
             native_index_dir=args.native_index_dir,
             region_chrom=args.region_chrom,
             region_start=args.region_start,
@@ -445,7 +466,9 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--max-merge-gap", type=int, default=0)
     reconcile.add_argument("--max-child-gap", type=int, default=0)
     reconcile.add_argument("--gap-tolerant", action="store_true",
-                           help="allow bounded unaligned gaps between collinear segments")
+                           help="legacy flag retained for compatibility. Use --block-gap-policy bounded.")
+    reconcile.add_argument("--block-gap-policy", choices=BLOCK_GAP_POLICIES, default="inherited",
+                           help="preserve supplied grouping or refine it using the parent and child gap limits")
     reconcile.add_argument("--copy-id-scope", choices=("local", "global"), default="local")
     reconcile.add_argument("--guide-tree-id")
     reconcile.set_defaults(func=_reconcile)
@@ -482,7 +505,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-merge-gap", type=int, default=0)
     run.add_argument("--max-child-gap", type=int, default=0)
     run.add_argument("--gap-tolerant", action="store_true",
-                     help="allow bounded unaligned gaps between collinear segments")
+                     help="allow bounded unaligned gaps in legacy chaining policies")
+    run.add_argument("--block-gap-policy", choices=BLOCK_GAP_POLICIES, default="inherited",
+                     help="in block-aware mode, preserve supplied grouping or enforce both gap limits")
     run.add_argument("--profile", action="store_true", help="write stage timing and peak RSS profile")
     run.add_argument("--profile-output", help="profile JSON path (default: <output-dir>/profile.json)")
     run.add_argument("--compact-ancestry", action="store_true",
@@ -501,7 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--downward-refinement", action="store_true",
                      help="split descendants using stored runs after upward common refinement")
     run.add_argument("--reconciliation-policy", choices=("block-aware", "common-refinement", "segment-chaining", "anchor-chaining"),
-                     default="block-aware", help="atomic preservation policy for upward reconciliation")
+                     default="block-aware", help="grouping policy for upward reconciliation")
     run.add_argument("--native-index-dir", help="validated SQLite native-segment index directory")
     run.add_argument("--region-chrom", help="bounded parent-region chromosome")
     run.add_argument("--region-start", type=int, help="bounded parent-region start")

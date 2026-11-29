@@ -336,8 +336,8 @@ def test_stale_upward_policy_rejected(tmp_path):
 
 def test_downward_identity_versions_are_explicit():
     assert downward_identity() == {
-        "schema_version": "2",
-        "policy_version": "2",
+        "schema_version": "3",
+        "policy_version": "3",
         "upward_policy": "accepted-boundary-closure-v2",
     }
 

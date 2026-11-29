@@ -1,6 +1,6 @@
 # Checkpoint Schema
 
-Current upward schema: 0.9.0. Current finalized schema: 2. Earlier checkpoints need to be rebuilt. See [reconciliation outputs](RECONCILIATION.md) for the finalized tables.
+The current upward schema is 0.10.0 and the current finalized schema is 3. Rebuild earlier checkpoints from the original inputs in a new output directory. See [reconciliation outputs](RECONCILIATION.md) for the finalized tables.
 
 Each completed node package is written under `nodes/<node_id>/`:
 
@@ -87,6 +87,6 @@ do not resolve biological copies.
 
 ## Finalized outputs
 
-Upward schema 0.9.0 records the reconciliation policy and the identity of each saved mapping input. Both ancestry modes store the exact immediate links in `ancestry_links.tsv`. Internal compact `leaf_occurrences.tsv` tables have headers only.
+Upward schema 0.10.0 records the reconciliation semantics, block gap policy, gap limits, and the identity of each saved mapping input. A change to the gap policy invalidates resume. Both ancestry modes store the exact immediate links in `ancestry_links.tsv`. In block-aware mode those links retain their original component boundaries, and `parent_gaps.tsv` identifies regions covered by neither child within a coarse block. Internal compact `leaf_occurrences.tsv` tables have headers only.
 
-The `downward/` package uses schema 2 and policy 2, with identity `accepted-boundary-closure-v2`. It records every upward node manifest checksum and checksums for the refined pieces, family definitions and support tables. Resume rejects changes to identity or outputs. See [boundary refinement](DOWNWARD_REFINEMENT.md).
+The `downward/` package uses schema 3 and policy 3 with accepted-boundary closure. It records every upward node manifest checksum and checksums for the refined pieces, family definitions and support tables. Resume rejects changes to identity or outputs. See [boundary refinement](DOWNWARD_REFINEMENT.md).
