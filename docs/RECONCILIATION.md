@@ -17,9 +17,9 @@ For a single node, `reconcile-node` accepts `--left-runs` and `--right-runs` as 
 }
 ```
 
-Use one descriptor for every edge in your tree. With `--leaf-init saved`, leaf descriptors need PSL or ChainNet block groupings. With supplied leaf seeds, the saved mapping coordinates are clipped to those seeds. At an internal node, every saved format supplies exact edge mappings and the current node blocks provide the grouping. The original identifiers in an internal edge TSV label input evidence.
+Use one descriptor for every edge in your tree. An `edge-tsv` descriptor accepts either a single `path` or a `paths` list of TSV shards. Include each observation once. The complete logical edge is assembled before projection analysis, even if its rows are stored by chromosome. With `--leaf-init saved`, leaf descriptors need PSL or ChainNet block groupings. With supplied leaf seeds, the saved mapping coordinates are clipped to those seeds. At an internal node, the current blocks determine the clipping geometry. The original saved block is recorded as `source_block_id`, and inherited-state slices have a separate `fragment_id`.
 
-Use `--copy-id-scope local` for edge-local copy labels. Use `--copy-id-scope global` only when corresponding copies across children have been established. Multiple placements of the same interval can be represented by hypothesis IDs instead of copy IDs. Hypothesis IDs are namespaced by edge.
+Use `--copy-id-scope local` for edge-local copy labels. Use `--copy-id-scope global` only when corresponding copies across children have been established. Multiple placements of the same interval can be represented by hypothesis IDs instead of copy IDs. Block-aware analysis keeps the supplied hypothesis and observation IDs and scopes them to their original edge and occurrence.
 
 ## Parent-run TSV
 
@@ -35,7 +35,7 @@ For the separate single-ancestor `build` command, use an [alignment-run TSV](../
 
 ## Spans and support
 
-Block-aware reconciliation follows the continuity of supplied blocks and their occurrence tracks. A constant duplication conflict or unresolved hypothesis can occupy one coarse block across many exact components. Changes in source block, occurrence, copy or hypothesis identity, inherited mapping state, chromosome, strand, or collinear order can impose coarse boundaries. Fine conflicts remain in `conflicts.tsv` even when the surrounding block is coalesced.
+Block-aware reconciliation processes each occurrence in source-coordinate order on its source sequence. A sequence change or a uniquely mapped strand change ends a projection segment. Returning to the earlier sequence or strand starts a new segment. Locally collinear portions remain eligible for support. A constant duplication conflict or unresolved hypothesis can still occupy one coarse block across many exact components. `projection_segments.tsv` records structural spans and separate segment IDs. `projection_issues.tsv` records the exact footprints of competing placements, target reuse, and implicated disjoint order reversals, using the original occurrence identities. Fine conflicts remain in `conflicts.tsv` when the surrounding block is coalesced.
 
 Both `reconcile-node` and block-aware `run-tree` default to `--block-gap-policy inherited`. Compatible parts of the same supplied block can remain grouped across internal gaps of any length. Use `--block-gap-policy bounded --max-merge-gap 5000 --max-child-gap 5000` to refine those internal gaps using both limits in base pairs. A gap over either limit splits the track. Distinct source blocks keep their own boundaries under both settings. The legacy reconciliation policies keep their existing atomic and chaining rules.
 
@@ -43,13 +43,13 @@ The working halSynteny baseline uses `--hal-synteny-min-block-size 5000 --hal-sy
 
 The single-node result reports coarse blocks in `*.blocks.tsv` and their size-filtered subset in `*.final_blocks.tsv`. It records exact components in `*.left_mapping_evidence.tsv` and `*.right_mapping_evidence.tsv`, covered atomic intervals in `*.atomic_intervals.tsv`, and segments covered by neither side inside a coarse block in `*.parent_gaps.tsv`. Tree checkpoints record the same evidence in the edge run, atomic interval, conflict, and parent gap tables. The summaries count coarse blocks and atomic evidence intervals separately. Short components remain available for descendant projection even when a block falls below the final size filter.
 
-Tree runs using the block-aware policy finalize automatically. `--downward-refinement` requests finalization for the historical traversal policies. Finalization propagates cuts in both directions until accepted mappings have a consistent partition. Unresolved hypotheses retain their exact evidence and possible boundary images. Accepted mappings contribute guaranteed cuts. Explicit and compact ancestry project through the same immediate component links. Descendant coordinates are limited to the paired bases in those links.
+Tree runs using the block-aware policy finalize automatically. `--downward-refinement` requests finalization for the historical traversal policies. Checkpointed `local_evidence.tsv` records the classification and status of covered atomic intervals. Its eligibility transitions seed boundary closure along with the structural block boundaries. Final pieces use the evidence intersecting their own coordinates. Exact competing placements remain visible and contribute possible rather than guaranteed cuts. Saved mappings can narrow inherited uncertainty where checkpointed spatial evidence establishes the local state. Uncovered regions and explicit inherited statuses retain their conservative scope. Explicit and compact ancestry project through the same component links.
 
 ## Global output
 
 - `families.tsv` groups finalized pieces by connected accepted correspondences. Clade-restricted families have an anchor below the root. The size annotation uses the largest span among the highest pieces.
-- `pieces.tsv` contains local piece coordinates, original block IDs for split lineage, family membership, and anchor status.
-- `edge_support.tsv` gives exact child and parent coordinate pairs. The `family_link` column records whether the support joins two family pieces. In block-aware mode, pieces with unresolved conflicts and child pieces with disconnected support within a coarse parent retain their coordinates without joining families. `unresolved.tsv` gives unresolved edge runs with their hypothesis IDs, and `unmapped.tsv` records lack of mapping evidence.
+- `pieces.tsv` contains local coordinates, original block IDs, family membership, anchor status, and each piece's evidence-based eligibility.
+- `edge_support.tsv` gives exact child and parent coordinate pairs. The `family_link` column reflects eligibility at both finalized endpoints and the shared-support connectivity check. `unresolved.tsv` retains uncertain edge coordinates, supplied hypotheses, and placement barriers. `unmapped.tsv` records lack of mapping evidence.
 - `export-descendants` streams extant coordinates and strand relative to each highest family piece. An occurrence may have several exact runs. A family spanning distinct copy tracks may have more than one highest piece.
 
 A family definition reflects accepted coordinate correspondence. The output distinguishes unavailable projections from biological absence and records ambiguity for interpretation.
@@ -57,3 +57,20 @@ A family definition reflects accepted coordinate correspondence. The output dist
 ## Remaining research questions
 
 The block-aware policy makes local grouping decisions under a specified tree and the supplied mapping identities. Its biological accuracy, ambiguity calibration, and whole-genome scaling require further evaluation.
+
+## Replay a saved Anc2 run
+
+Use the original tree, node map, leaf seeds, and complete saved edge manifest.
+Use a new output directory so the previous audit remains available for comparison.
+Run this from an environment with TreeSynteny installed from the updated checkout.
+
+```sh
+tree-synteny run-tree \
+  --backend saved --reconciliation-policy block-aware \
+  --tree "$ANC2_AUDIT/tree.nwk" --node-map "$ANC2_AUDIT/node-map.tsv" \
+  --leaf-blocks "$ANC2_AUDIT/leaf-blocks" --saved-edges "$ANC2_AUDIT/edges.json" \
+  --output-dir "$ANC2_AUDIT/replay-local-projections"
+```
+
+Set `ANC2_AUDIT` to the saved input directory and use its actual filenames.
+Reuse the earlier audit's copy scope and gap policy when comparing runs.

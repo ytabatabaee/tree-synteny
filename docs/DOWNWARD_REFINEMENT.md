@@ -18,4 +18,4 @@ The finalized `downward/` package contains split lineage and breakpoint events p
 
 ## Checkpoint identity
 
-The upward schema is 0.10.0. The finalized schema and policy are both version 3. The final manifest records tree and node-map hashes, every input node manifest hash, and checksums for the completed outputs. Resume rejects incompatible or changed packages. Refinement reads immutable upward files and installs the complete finalized package atomically.
+The upward schema is 0.11.0. The finalized schema and policy are both version 4. In block-aware mode, local support changes supply additional boundary seeds, and each finalized piece is classified from the clipped spatial evidence. The lineage keeps its original coarse classification. Family links require eligible pieces at both endpoints and connected exact support. The manifest records tree and node-map hashes, every input node manifest hash, and checksums for the completed outputs. Resume rejects incompatible or changed packages. Refinement reads immutable upward files and installs the finalized package atomically.

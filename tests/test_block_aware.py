@@ -340,8 +340,12 @@ def test_saved_capture_preserves_structural_splits_and_exact_evidence(fixture, c
     assert coarse == [(b.parent_chrom, b.parent_start, b.parent_end, b.classification)
                       for b in subdivided.blocks]
     assert 1 < len(result.blocks) < len(result.atomic_intervals) < len(subdivided.atomic_intervals)
+    # The capture's reused target bases remain in the exact evidence, outside
+    # the uniquely projectable occurrence rows.
+    excluded = {(issue.parent_chrom, base) for issue in result.projection_issues if issue.kind == "target_reuse"
+                for base in range(issue.start, issue.end)}
     assert occurrence_pairs(result) == occurrence_pairs(subdivided) == Counter(
-        pair for run in left for pair in run_pairs(run)
+        pair for run in left for pair in run_pairs(run) if (pair[3], pair[4]) not in excluded
     )
 
 

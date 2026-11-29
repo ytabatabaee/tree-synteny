@@ -42,6 +42,8 @@ from .io import (
     write_node_statistics,
     write_parent_blocks,
     write_parent_gaps,
+    write_projection_issues,
+    write_projection_segments,
     write_provenance,
     write_reconciled_occurrences,
     write_summary,
@@ -62,14 +64,14 @@ from .reconcile import (
     reconcile_node,
 )
 from .tree import TraversalPlan, build_traversal_plan
-from .utils import sha256_file
+from .utils import effective_status, sha256_file
 
 
 class CheckpointError(RuntimeError):
     """Raised for stale, incomplete, or invalid checkpoint packages."""
 
 
-CHECKPOINT_SCHEMA_VERSION = "0.10.0"
+CHECKPOINT_SCHEMA_VERSION = "0.11.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,12 +239,16 @@ def run_tree(
             step.hal_genome, right_package.blocks
         )
         profile_stages["native_edge_extraction"] += time.perf_counter() - stage_start
-        from .block_inputs import namespace_hypothesis, normalize_edge_runs
-
         for_block_aware = config.reconciliation_policy == "block-aware"
-        normalize = normalize_edge_runs if for_block_aware else lambda rows: tuple(map(namespace_hypothesis, rows))
-        left_result = replace(left_result, runs=normalize(left_result.runs))
-        right_result = replace(right_result, runs=normalize(right_result.runs))
+        if for_block_aware:
+            if config.backend in {"saved", "fake"}:
+                left_result = _inherit_saved_evidence(left_package, left_result)
+                right_result = _inherit_saved_evidence(right_package, right_result)
+        else:
+            from .block_inputs import namespace_hypothesis
+
+            left_result = replace(left_result, runs=tuple(map(namespace_hypothesis, left_result.runs)))
+            right_result = replace(right_result, runs=tuple(map(namespace_hypothesis, right_result.runs)))
         left_runs = [run.to_parent_mapped_run() for run in left_result.runs]
         right_runs = [run.to_parent_mapped_run() for run in right_result.runs]
         stage_start = time.perf_counter()
@@ -550,6 +556,16 @@ def _extract_child_edge(extractor, package, child_node, parent_node, child_genom
                              parent_hal_genome=parent_genome, child_blocks=blocks)
 
 
+def _inherit_saved_evidence(package, extraction):
+    from .local_evidence import LocalEvidence
+
+    evidence_path = package.path / "local_evidence.tsv"
+    evidence = LocalEvidence(read_node_blocks(evidence_path) if evidence_path.exists() else ())
+    blocks = {block.block_id: block for block in package.blocks}
+    runs = tuple(piece for run in extraction.runs for piece in evidence.inherit(run, blocks[run.child_block_id]))
+    return replace(extraction, runs=runs)
+
+
 def _update_node_statistics(result, left_package, right_package, left_result, right_result, leaf_occurrences):
     if result.statistics is None:
         object.__setattr__(result, "statistics", {})
@@ -579,7 +595,11 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
         occurrences = {(run.child_block_id, run.child_occurrence_id, run.copy_id) for run in extraction.runs}
         status_by_occurrence = {}
         for run in extraction.runs:
-            status_by_occurrence[(run.child_block_id, run.child_occurrence_id, run.copy_id)] = run.status
+            occurrence = (run.child_block_id, run.child_occurrence_id, run.copy_id)
+            status_by_occurrence[occurrence] = effective_status(
+                status_by_occurrence.get(occurrence, ""), run.status,
+                run.inherited_barrier_status, run.current_edge_barrier_status,
+            )
         result.statistics[f"{side}_input_block_count"] = len(input_blocks)
         result.statistics[f"{side}_mapped_child_block_count"] = len(mapped_blocks)
         result.statistics[f"{side}_unmapped_child_block_count"] = len(unmapped_blocks)
@@ -847,6 +867,9 @@ def _write_internal_checkpoint(
     }
     if manifest["parameters"]["reconciliation_policy"] == "block-aware":
         writers["parent_gaps.tsv"] = lambda p: write_parent_gaps(p, result.parent_gaps)
+        writers["projection_segments.tsv"] = lambda p: write_projection_segments(p, result.projection_segments)
+        writers["projection_issues.tsv"] = lambda p: write_projection_issues(p, result.projection_issues)
+        writers["local_evidence.tsv"] = lambda p: write_node_blocks(p, result.local_evidence)
     if compact_ancestry:
         writers["boundary_events.tsv"] = lambda p: _write_boundary_events(p, blocks)
     writers.update({name: (lambda p, value=content: p.write_text(value, encoding="utf-8"))

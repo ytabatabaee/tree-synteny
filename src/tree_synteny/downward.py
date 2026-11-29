@@ -12,23 +12,27 @@ from statistics import mean, median
 
 from .io import (
     read_edge_mapping_runs,
+    read_node_blocks,
+    read_projection_issues,
     write_edge_mapping_runs,
     write_leaf_occurrences,
     write_node_blocks,
     write_node_occurrences,
     write_node_statistics,
 )
+from .local_evidence import LocalEvidence, apply_placement_conflicts
+from .projection import index_issues
 from .utils import accepted_mapping, project_interval, sha256_file
 
-DOWNWARD_SCHEMA_VERSION = "3"
-DOWNWARD_POLICY_VERSION = "3"
+DOWNWARD_SCHEMA_VERSION = "4"
+DOWNWARD_POLICY_VERSION = "4"
 
 
 def downward_identity():
     return {
         "schema_version": DOWNWARD_SCHEMA_VERSION,
         "policy_version": DOWNWARD_POLICY_VERSION,
-        "upward_policy": "accepted-boundary-closure-v2",
+        "upward_policy": "local-eligibility-closure-v3",
     }
 
 
@@ -45,7 +49,7 @@ def _quantile(values, fraction):
     return values[lo] + (values[hi] - values[lo]) * (position - lo)
 
 
-def refine_blocks(blocks, cuts, ambiguous_cuts=()):
+def refine_blocks(blocks, cuts, ambiguous_cuts=(), *, local_evidence=None):
     """Refine each original interval independently; validate its exact partition."""
     output, lineage = [], []
     ambiguous_cuts = set(ambiguous_cuts)
@@ -60,12 +64,16 @@ def refine_blocks(blocks, cuts, ambiguous_cuts=()):
                 block.block_id if len(points) == 2 else f"{block.block_id}.down.{start}-{end}"
             )
             ambiguous = any((block.block_id, p) in ambiguous_cuts for p in (start, end))
+            classification, status = block.classification, block.mapping_status
+            if local_evidence is not None:
+                classification, status = local_evidence.summarize(block, start, end)
             piece = replace(
                 block,
                 block_id=block_id,
                 start=start,
                 end=end,
-                mapping_status="ambiguous" if ambiguous else block.mapping_status,
+                classification=classification,
+                mapping_status="ambiguous" if ambiguous else status,
             )
             pieces.append(piece)
             lineage.append(
@@ -75,6 +83,7 @@ def refine_blocks(blocks, cuts, ambiguous_cuts=()):
                     "original_start": block.start,
                     "original_end": block.end,
                     "original_mapping_status": block.mapping_status,
+                    "original_classification": block.classification,
                     "ambiguous_breakpoint": ambiguous,
                 }
             )
@@ -158,6 +167,7 @@ def _clip_runs(runs, pieces, lineage):
                 replace(
                     run,
                     child_block_id=piece.block_id,
+                    source_block_id=run.source_block_id or run.child_block_id,
                     child_start=start,
                     child_end=end,
                     parent_start=a,
@@ -167,7 +177,7 @@ def _clip_runs(runs, pieces, lineage):
     return tuple(result)
 
 
-def _project(parent, child, runs, boundaries):
+def _project(parent, child, runs, boundaries, *, local_evidence=None):
     blocks = {block.block_id: block for block in child.blocks}
     chrom_points = defaultdict(list)
     for chrom, point in boundaries:
@@ -223,13 +233,18 @@ def _project(parent, child, runs, boundaries):
                 )
         for run, coordinate in rows:
             block = blocks[run.child_block_id]
+            classification, status = block.classification, block.mapping_status
+            if local_evidence is not None:
+                base = min(coordinate, run.child_end - 1)
+                classification, status = local_evidence.summarize(block, base, base + 1)
             uncertain = (
-                block.mapping_status == "ambiguous"
-                or block.classification in {"ambiguous", "complex"}
+                status in {"ambiguous", "unaligned"}
+                or classification in {"ambiguous", "complex"}
                 or not accepted_mapping(run)
                 or run.inherited_barrier_status == "ambiguous"
                 or run.current_edge_barrier_status == "ambiguous"
-                or len(alternatives[(run.child_block_id, run.child_occurrence_id, run.copy_id)]) > 1
+                or (local_evidence is None
+                    and len(alternatives[(run.child_block_id, run.child_occurrence_id, run.copy_id)]) > 1)
             )
             for origin in origins:
                 ambiguous = uncertain or origin["ambiguous"]
@@ -340,7 +355,7 @@ class _BoundaryInterval:
     payload: object
 
 
-def close_boundary_partitions(packages, edges, *, with_origins=False):
+def close_boundary_partitions(packages, edges, *, with_origins=False, eligibility_cuts=None):
     """Propagate cuts in both directions until every accepted image is present."""
     from .extract import _IntervalIndex
 
@@ -353,6 +368,10 @@ def close_boundary_partitions(packages, edges, *, with_origins=False):
             for point in (block.start, block.end):
                 points[key].add(point)
                 origins[key, point].add((node, block.block_id, block.chrom, point))
+        for block_id, chrom, point in (eligibility_cuts or {}).get(node, ()):
+            key = node, chrom
+            points[key].add(point)
+            origins[key, point].add((node, block_id, chrom, point))
     for runs in edges.values():
         for run in runs:
             if not accepted_mapping(run):
@@ -421,7 +440,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
         identity = package.manifest.get("run_identity", {})
         if identity.get("downward") != downward_identity():
             raise CheckpointError(
-                "stale upward policy: downward refinement requires accepted-boundary-closure-v2"
+                "stale upward policy: downward refinement requires local eligibility closure"
             )
         if (
             identity.get("tree_sha256") != plan.tree_sha256
@@ -460,14 +479,23 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
     from .block_inputs import normalize_edge_runs
     from .families import family_writers
 
-    edges = {
-        (step.node_id, child): normalize_edge_runs(read_edge_mapping_runs(
-            packages[step.node_id].path / f"{side}_edge_runs.tsv"))
-        for step in plan.steps
-        for side, child in (("left", step.left_child), ("right", step.right_child))
-    }
-    cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True)
-    refinements = {node: refine_blocks(package.blocks, cuts[node])
+    block_aware = common_identity.get("reconciliation_policy") == "block-aware"
+    evidence = {}
+    for node, package in packages.items():
+        if block_aware:
+            path = package.path / "local_evidence.tsv"
+            evidence[node] = LocalEvidence(read_node_blocks(path) if path.exists() else ())
+    edges = {}
+    for step in plan.steps:
+        directory = packages[step.node_id].path
+        issues = index_issues(read_projection_issues(directory / "projection_issues.tsv")) if block_aware else {}
+        for side, child in (("left", step.left_child), ("right", step.right_child)):
+            rows = read_edge_mapping_runs(directory / f"{side}_edge_runs.tsv")
+            edges[step.node_id, child] = (tuple(apply_placement_conflicts(rows, issues))
+                                         if block_aware else normalize_edge_runs(rows))
+    seeds = {node: local.eligibility_cuts(packages[node].blocks) for node, local in evidence.items()}
+    cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True, eligibility_cuts=seeds)
+    refinements = {node: refine_blocks(package.blocks, cuts[node], local_evidence=evidence.get(node))
                    for node, package in packages.items()}
     events_by_child = {}
     for (parent, child), runs in edges.items():
@@ -478,7 +506,8 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
              "origin_coordinate": coordinate, "ambiguous": False}
             for node, block, chrom, coordinate in sorted(cut_origins[(parent, b.chrom), point])
         ] for b in pieces for point in (b.start, b.end)}
-        events_by_child[child], _, _ = _project(package, packages[child], runs, origins)
+        events_by_child[child], _, _ = _project(package, packages[child], runs, origins,
+                                               local_evidence=evidence.get(child))
 
     node_rows, writers = [], {}
     node_order = [plan.root.node_id]
@@ -508,7 +537,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
     minimum = packages[plan.root.node_id].manifest.get("parameters", {}).get("min_block_length", 1)
     writers.update(family_writers(
         packages, refinements, edges, node_order, minimum,
-        block_aware=common_identity.get("reconciliation_policy") == "block-aware",
+        block_aware=block_aware,
     ))
 
     writers["statistics.json"] = lambda p: p.write_text(

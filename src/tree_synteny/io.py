@@ -20,6 +20,7 @@ from .models import (
     ParentMappedRun,
     UnmappedEdgeEvidence,
 )
+from .projection import ProjectionIssue, ProjectionSegment
 from .reconcile import (
     AtomicInterval,
     ConflictRecord,
@@ -70,6 +71,8 @@ PARENT_RUN_FIELDS = PARENT_RUN_CORE_FIELDS + (
     "component_id",
     "current_edge_barrier_status",
     "current_edge_barrier_reason",
+    "source_block_id",
+    "fragment_id",
 )
 
 NODE_BLOCK_FIELDS = (
@@ -144,6 +147,8 @@ EDGE_MAPPING_FIELDS = EDGE_MAPPING_CORE_FIELDS + (
     "component_id",
     "current_edge_barrier_status",
     "current_edge_barrier_reason",
+    "source_block_id",
+    "fragment_id",
 )
 
 UNMAPPED_EDGE_FIELDS = (
@@ -251,6 +256,8 @@ def read_parent_runs(path: str | Path) -> list[ParentMappedRun]:
                         component_id=row.get("component_id", ""),
                         current_edge_barrier_status=row.get("current_edge_barrier_status", ""),
                         current_edge_barrier_reason=row.get("current_edge_barrier_reason", ""),
+                        source_block_id=row.get("source_block_id", ""),
+                        fragment_id=row.get("fragment_id", ""),
                     )
                 )
             except (KeyError, ValueError) as exc:
@@ -399,6 +406,8 @@ def read_edge_mapping_runs(path: str | Path) -> list[EdgeMappingRun]:
                         row.get("component_id", ""),
                         row.get("current_edge_barrier_status", ""),
                         row.get("current_edge_barrier_reason", ""),
+                        row.get("source_block_id", ""),
+                        row.get("fragment_id", ""),
                     )
                 )
             except (KeyError, ValueError) as exc:
@@ -555,6 +564,23 @@ def write_conflicts(path: str | Path, records: Iterable[ConflictRecord]) -> None
 
 def write_parent_gaps(path: str | Path, records: Iterable[ParentGap]) -> None:
     _write_dataclasses(path, records, list(ParentGap.__dataclass_fields__))
+
+
+def write_projection_segments(path, rows: Iterable[ProjectionSegment]) -> None:
+    _write_dataclasses(path, rows, list(ProjectionSegment.__dataclass_fields__))
+
+
+def write_projection_issues(path, rows: Iterable[ProjectionIssue]) -> None:
+    _write_dataclasses(path, rows, list(ProjectionIssue.__dataclass_fields__))
+
+
+def read_projection_issues(path: Path) -> list[ProjectionIssue]:
+    with path.open(newline="", encoding="utf-8") as stream:
+        return [
+            ProjectionIssue(**{key: int(value) if key in {"start", "end"} else value
+                               for key, value in row.items()})
+            for row in csv.DictReader(stream, delimiter="\t")
+        ]
 
 
 def write_node_blocks(path: str | Path, records: Iterable[NodeBlock]) -> None:

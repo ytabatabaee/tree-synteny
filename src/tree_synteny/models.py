@@ -95,6 +95,8 @@ class ParentMappedRun:
     component_id: str = ""
     current_edge_barrier_status: str = ""
     current_edge_barrier_reason: str = ""
+    source_block_id: str = ""
+    fragment_id: str = ""
 
     def __post_init__(self) -> None:
         if self.synteny_chain_id and self.copy_id:
@@ -141,12 +143,14 @@ class ParentMappedRun:
             )
 
     @property
-    def record_id(self) -> tuple[str, str, str, str]:
+    def record_id(self) -> tuple[str, ...]:
         return (
             self.child_node,
             self.child_block_id,
             self.child_occurrence_id,
             self.source_anchor_id,
+            self.source_block_id,
+            self.fragment_id,
         )
 
 
@@ -257,6 +261,8 @@ class EdgeMappingRun:
     component_id: str = ""
     current_edge_barrier_status: str = ""
     current_edge_barrier_reason: str = ""
+    source_block_id: str = ""
+    fragment_id: str = ""
 
     def __post_init__(self) -> None:
         if self.synteny_chain_id and self.copy_id:
@@ -301,6 +307,8 @@ class EdgeMappingRun:
             component_id=self.component_id,
             current_edge_barrier_status=self.current_edge_barrier_status,
             current_edge_barrier_reason=self.current_edge_barrier_reason,
+            source_block_id=self.source_block_id,
+            fragment_id=self.fragment_id,
         )
 
 

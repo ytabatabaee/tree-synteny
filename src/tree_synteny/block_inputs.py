@@ -220,12 +220,18 @@ def read_source(spec, base, child, parent):
         return (base / spec[key]).resolve()
 
     kind = spec["format"]
-    path = locate("path")
     if kind == "edge-tsv":
-        runs = tuple(read_edge_mapping_runs(path))
+        if "paths" in spec:
+            if "path" in spec or not isinstance(spec["paths"], list) or not spec["paths"]:
+                raise ValueError("edge-tsv descriptor requires one path or a nonempty paths list")
+            paths = tuple((base / filename).resolve() for filename in spec["paths"])
+        else:
+            paths = (locate("path"),)
+        runs = tuple(run for path in paths for run in read_edge_mapping_runs(path))
         if any((row.child_node, row.parent_node) != (child, parent) for row in runs):
-            raise ValueError(f"{path}: rows belong to a different edge")
-        return (), runs, (path,)
+            raise ValueError(f"saved edge {child}->{parent}: rows belong to a different edge")
+        return (), runs, paths
+    path = locate("path")
     if kind == "psl":
         blocks = tuple(_psl_blocks(path))
         files = (path,)
@@ -286,14 +292,17 @@ class SavedEdgeExtractor:
                     continue
                 pair = PairedComponent(row.child_chrom, row.child_start, row.child_end, row.parent_chrom,
                                        row.parent_start, row.parent_end, row.strand).clip("child", block.start, block.end)
+                if self.preserve_occurrences:
+                    projected.append(replace(
+                        row, child_block_id=block.block_id,
+                        source_block_id=row.source_block_id or row.child_block_id, **asdict(pair),
+                    ))
+                    continue
                 preserve = preserve_supplied and row.child_block_id == block.block_id
                 status = effective_status(block.mapping_status, row.status)
                 occurrence = f"{block.block_id}:{row.copy_id or 'unresolved'}"
                 if preserve:
                     occurrence = row.child_occurrence_id
-                elif self.preserve_occurrences:
-                    occurrence = stable_id("occurrence-", (block.block_id, row.child_block_id,
-                                                           row.child_occurrence_id))
                 projected.append(replace(
                     row, child_block_id=block.block_id, child_start=pair.child_start,
                     child_end=pair.child_end, parent_start=pair.parent_start, parent_end=pair.parent_end,

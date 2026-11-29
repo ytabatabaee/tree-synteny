@@ -43,8 +43,8 @@ def inherited_copy_tracks(run) -> bool:
 
 def accepted_mapping(run) -> bool:
     return (run.status in {"unique", "duplicated"} and not unresolved_mapping(run)
-            and run.inherited_barrier_status != "ambiguous"
-            and run.current_edge_barrier_status != "ambiguous"
+            and run.inherited_barrier_status not in {"ambiguous", "unaligned"}
+            and run.current_edge_barrier_status not in {"ambiguous", "unaligned"}
             and (run.status != "duplicated" or bool(run.copy_id) or inherited_copy_tracks(run)))
 
 

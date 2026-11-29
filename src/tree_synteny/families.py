@@ -10,8 +10,9 @@ from pathlib import Path
 from .ancestry import AncestryReader, clip_leaf, finalized_checkpoint, project_leaf_link
 from .block_inputs import PairedComponent, stable_id
 from .extract import _IntervalIndex
+from .local_evidence import family_eligible
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
-from .reconcile import CONFLICT_REASONS, ReconciledOccurrence
+from .reconcile import ReconciledOccurrence
 from .utils import accepted_mapping
 
 
@@ -87,6 +88,8 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
             geometry = PairedComponent(run.child_chrom, run.child_start, run.child_end, run.parent_chrom,
                                        run.parent_start, run.parent_end, run.strand)
             for child in by_origin[run.child_node, run.child_block_id]:
+                if child.chrom != run.child_chrom:
+                    continue
                 clipped = geometry.clip("child", child.start, child.end)
                 if clipped is None:
                     continue
@@ -100,13 +103,9 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
                         "duplication_conflict", "orientation_conflict", "order_conflict",
                     }
                     if block_aware:
-                        # A coarse conflict region can hold competing exact
-                        # tracks without establishing their equivalence.
-                        family_link = all(
-                            piece.classification not in CONFLICT_REASONS
-                            and piece.mapping_status not in {"ambiguous", "unaligned"}
-                            for piece in (parent, child)
-                        )
+                        # Both endpoints are finalized pieces with locally
+                        # recomputed eligibility and closed exact boundaries.
+                        family_link = family_eligible(parent) and family_eligible(child)
                     row = {
                         "parent_piece_id": a[1], "child_piece_id": b[1],
                         "family_link": "yes" if family_link else "no",
@@ -152,6 +151,7 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
                 "chrom": block.chrom, "start": block.start, "end": block.end,
                 "mapping_status": block.mapping_status, "classification": block.classification,
                 "original_block_id": origins[node, piece_id]["original_block_id"],
+                **({"family_eligible": "yes" if family_eligible(block) else "no"} if block_aware else {}),
                 "anchor": "yes" if (node, piece_id) in anchors else "no",
             })
     family_rows.sort(key=lambda row: row["family_id"])
@@ -159,6 +159,8 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
     family_fields = ("family_id", "scope", "anchor_nodes", "pieces", "anchor_span_bp", "passes_minimum_size")
     piece_fields = ("family_id", "node", "piece_id", "chrom", "start", "end", "mapping_status",
                     "classification", "original_block_id", "anchor")
+    if block_aware:
+        piece_fields += ("family_eligible",)
 
     def missing_rows():
         for (parent, child), runs in sorted(edges.items()):

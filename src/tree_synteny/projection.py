@@ -1,0 +1,214 @@
+"""Source-ordered projection segments and exact conflicts for block-aware reconciliation."""
+
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import accumulate, groupby, pairwise
+from operator import attrgetter
+
+from .utils import project_interval
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Geometry:
+    child_chrom: str
+    start: int
+    end: int
+    parent_chrom: str
+    parent_start: int
+    parent_end: int
+    strand: str
+
+    @property
+    def direction(self):
+        return self.parent_chrom, self.strand
+
+    @property
+    def ordered_parent(self):
+        return ((self.parent_start, self.parent_end) if self.strand == "+"
+                else (-self.parent_end, -self.parent_start))
+
+    def image(self, start, end):
+        return project_interval(start, end, self.start, self.end, self.parent_start, self.strand)
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class ProjectionIssue:
+    child_node: str
+    source_block_id: str
+    child_occurrence_id: str
+    copy_id: str
+    species: str
+    parent_chrom: str
+    start: int
+    end: int
+    kind: str
+
+    @property
+    def source(self):
+        return self.child_node, self.source_block_id, self.child_occurrence_id, self.copy_id, self.species
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class ProjectionSegment:
+    segment_id: str
+    child_node: str
+    child_block_id: str
+    source_block_id: str
+    child_occurrence_id: str
+    copy_id: str
+    species: str
+    child_chrom: str
+    child_start: int
+    child_end: int
+    parent_chrom: str
+    start: int
+    end: int
+    strand: str
+    hypothesis_id: str
+
+
+def source_identity(run):
+    return (run.child_node, run.source_block_id or run.child_block_id,
+            run.child_occurrence_id, run.copy_id, getattr(run, "species", run.child_node))
+
+
+def _canonical_geometry(runs):
+    diagonals = defaultdict(list)
+    for run in runs:
+        offset = run.parent_start - (run.start if run.strand == "+" else -run.end)
+        diagonals[run.chrom, run.parent_chrom, run.strand, offset].append((run.start, run.end))
+    result = []
+    for (child_chrom, parent_chrom, strand, offset), intervals in diagonals.items():
+        for lo, hi in union_intervals(intervals):
+            p0, p1 = ((lo + offset, hi + offset) if strand == "+" else (offset - hi, offset - lo))
+            result.append(Geometry(child_chrom, lo, hi, parent_chrom, p0, p1, strand))
+    return sorted(result)
+
+
+def union_intervals(intervals):
+    merged = []
+    for lo, hi in sorted(intervals):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = merged[-1][0], max(hi, merged[-1][1])
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _overlapping_pairs(geometry, chromosome, start, end):
+    active = []
+    previous_chrom = None
+    for current in sorted(geometry, key=attrgetter(chromosome, start, end)):
+        chrom, lo, hi = (getattr(current, name) for name in (chromosome, start, end))
+        if chrom != previous_chrom:
+            active = []
+        active = [other for other in active if getattr(other, end) > lo]
+        for other in active:
+            yield other, current, lo, min(hi, getattr(other, end))
+        active.append(current)
+        previous_chrom = chrom
+
+
+def _reversed_order(geometry):
+    """Find participants in disjoint order contradictions within one directional stretch."""
+    by_end = sorted(geometry, key=attrgetter("end"))
+    ends = [g.end for g in by_end]
+    max_before = list(accumulate((g.ordered_parent[0] for g in by_end), max))
+    starts = [g.start for g in geometry]
+    min_after = list(reversed(list(accumulate(
+        (g.ordered_parent[1] for g in reversed(geometry)), min,
+    ))))
+    for g in geometry:
+        before = bisect_right(ends, g.start) - 1
+        after = bisect_left(starts, g.end)
+        lo, hi = g.ordered_parent
+        if (before >= 0 and max_before[before] >= hi) or (after < len(starts) and min_after[after] <= lo):
+            yield g
+
+
+def analyze_projections(records, config):
+    """Process complete original occurrences before assigning rows to chromosome shards."""
+    originals, placements = defaultdict(list), defaultdict(list)
+    for run in records:
+        identity = source_identity(run)
+        originals[identity].append(run)
+        state = (run.status, run.inherited_barrier_status, run.current_edge_barrier_status)
+        placements[identity, run.child_block_id, run.chrom, run.hypothesis_id,
+                   run.synteny_chain_id, state].append(run)
+
+    conflicts = defaultdict(list)
+    occupied = {}
+    for identity, runs in originals.items():
+        geometry = _canonical_geometry(runs)
+        for chrom, intervals in groupby(geometry, key=attrgetter("child_chrom")):
+            union = union_intervals((g.start, g.end) for g in intervals)
+            occupied[identity, chrom] = ([lo for lo, _ in union], [hi for _, hi in union])
+        for first, second, lo, hi in _overlapping_pairs(geometry, "child_chrom", "start", "end"):
+            for g in (first, second):
+                conflicts[identity, g.parent_chrom, "competing_placement"].append(g.image(lo, hi))
+        for _, second, lo, hi in _overlapping_pairs(geometry, "parent_chrom", "parent_start", "parent_end"):
+            conflicts[identity, second.parent_chrom, "target_reuse"].append((lo, hi))
+        for _, stretch in groupby(geometry, key=lambda g: (g.child_chrom, *g.direction)):
+            for g in _reversed_order(list(stretch)):
+                conflicts[identity, g.parent_chrom, "order_reversal"].append((g.parent_start, g.parent_end))
+
+    segments = []
+    bounded = config.block_gap_policy == "bounded"
+    for key, runs in sorted(placements.items()):
+        identity, block_id, child_chrom, hypothesis, _, _ = key
+        starts, ends = occupied[identity, child_chrom]
+        geometry = _canonical_geometry(runs)
+        first = geometry[0]
+        for previous, current in pairwise(geometry):
+            parent_gap = current.ordered_parent[0] - previous.ordered_parent[1]
+            child_gap = current.start - previous.end
+            next_occupied = bisect_right(ends, previous.end)
+            intervenes = child_gap > 0 and next_occupied < len(starts) and starts[next_occupied] < current.start
+            if (
+                previous.direction != current.direction
+                or min(parent_gap, child_gap) < 0
+                or intervenes
+                or (bounded and (parent_gap > config.max_merge_gap or child_gap > config.max_child_gap))
+            ):
+                segments.append(_segment(len(segments), identity, block_id, hypothesis, first, previous))
+                first = current
+        segments.append(_segment(len(segments), identity, block_id, hypothesis, first, geometry[-1]))
+
+    issues = tuple(sorted(
+        ProjectionIssue(*identity, chrom, lo, hi, kind)
+        for (identity, chrom, kind), intervals in conflicts.items()
+        for lo, hi in union_intervals(intervals)
+    ))
+    return tuple(segments), issues
+
+
+def _segment(index, identity, block_id, hypothesis, first, last):
+    return ProjectionSegment(
+        f"SEG{index + 1:08d}", identity[0], block_id, *identity[1:], first.child_chrom, first.start, last.end,
+        first.parent_chrom, min(first.parent_start, last.parent_start),
+        max(first.parent_end, last.parent_end), first.strand, hypothesis,
+    )
+
+
+def index_issues(issues):
+    matches = defaultdict(list)
+    for issue in issues:
+        matches[issue.source, issue.parent_chrom].append(issue)
+    return matches
+
+
+def clip_issues(run, index):
+    """Yield exact parent subintervals and their issue kinds."""
+    issues = [issue for issue in index.get((source_identity(run), run.parent_chrom), ())
+              if issue.start < run.parent_end and issue.end > run.parent_start]
+    points = {run.parent_start, run.parent_end}
+    for issue in issues:
+        points.update((max(run.parent_start, issue.start), min(run.parent_end, issue.end)))
+    for lo, hi in pairwise(sorted(points)):
+        yield lo, hi, frozenset(issue.kind for issue in issues if issue.start < hi and issue.end > lo)
+
+
+PLACEMENT_CONFLICTS = frozenset({"target_reuse", "competing_placement"})

@@ -9,7 +9,16 @@ from dataclasses import dataclass
 from hashlib import sha256
 from itertools import pairwise
 
-from .models import ParentMappedRun
+from .models import NodeBlock, ParentMappedRun
+from .projection import (
+    PLACEMENT_CONFLICTS,
+    ProjectionIssue,
+    ProjectionSegment,
+    analyze_projections,
+    clip_issues,
+    index_issues,
+    source_identity,
+)
 from .utils import accepted_mapping, effective_status, unresolved_mapping
 
 CLASSIFICATIONS = (
@@ -26,7 +35,7 @@ CLASSIFICATIONS = (
 
 COPY_ID_SCOPES = ("local", "global")
 BLOCK_GAP_POLICIES = ("inherited", "bounded")
-BLOCK_AWARE_SEMANTICS = "coarse-track-topology-v2"
+BLOCK_AWARE_SEMANTICS = "local-projection-segments-v3"
 CONFLICT_REASONS = {
     "orientation_conflict": "unresolved_orientation_conflict",
     "order_conflict": "unresolved_order_conflict",
@@ -145,6 +154,7 @@ class ReconciledOccurrence:
     child_node: str
     child_block_id: str
     child_occurrence_id: str
+    source_block_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +214,9 @@ class ReconcileResult:
     statistics: dict[str, object] | None = None
     final_blocks: tuple[ParentBlock, ...] = ()
     parent_gaps: tuple[ParentGap, ...] = ()
+    projection_segments: tuple[ProjectionSegment, ...] = ()
+    projection_issues: tuple[ProjectionIssue, ...] = ()
+    local_evidence: tuple[NodeBlock, ...] = ()
 
 
 @dataclass(slots=True)
@@ -217,6 +230,7 @@ class _Atom:
     retained: bool
     block_id: str = ""
     topology: frozenset = frozenset()
+    projection_issues: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +263,8 @@ def _record_sort_key(record: ParentMappedRun) -> tuple[object, ...]:
         record.end,
         record.copy_id,
         record.source_anchor_id,
+        record.source_block_id,
+        record.fragment_id,
     )
 
 
@@ -272,48 +288,17 @@ def _project_run_to_parent_block(
     return _ProjectedPiece(record, overlap_start, overlap_end, child_start, child_end)
 
 
-def _source_track(run: ParentMappedRun, block_aware: bool) -> tuple[str, ...]:
-    identity = (run.child_node, run.child_block_id, run.child_occurrence_id, run.copy_id)
-    if block_aware:
-        return (*identity, run.species, run.hypothesis_id, run.synteny_chain_id)
-    return identity
+def _source_track(run: ParentMappedRun) -> tuple[str, ...]:
+    return run.child_node, run.child_block_id, run.child_occurrence_id, run.copy_id
 
 
-def _exact_track_intervals(runs: list[ParentMappedRun]) -> list[tuple[int, int, int, int]]:
-    """Canonical geometry for continuity only, with child coordinates in signed order."""
-    diagonals = defaultdict(list)
-    for run in runs:
-        child_start = run.start if run.strand == "+" else -run.end
-        diagonals[child_start - run.parent_start].append((run.parent_start, run.parent_end))
-    intervals = []
-    for offset, pieces in diagonals.items():
-        ordered = iter(sorted(pieces))
-        start, end = next(ordered)
-        for next_start, next_end in ordered:
-            if next_start > end:
-                intervals.append((start, end, start + offset, end + offset))
-                start = next_start
-            end = max(end, next_end)
-        intervals.append((start, end, start + offset, end + offset))
-    return sorted(intervals)
-
-
-def _order_conflicts(
-    runs: Iterable[ParentMappedRun], block_aware: bool = False
-) -> set[tuple[str, ...]]:
+def _order_conflicts(runs: Iterable[ParentMappedRun]) -> set[tuple[str, ...]]:
+    """Legacy whole-track conflicts for atomic reconciliation."""
     grouped: dict[tuple[str, ...], list[ParentMappedRun]] = defaultdict(list)
     for run in runs:
-        grouped[_source_track(run, block_aware)].append(run)
+        grouped[_source_track(run)].append(run)
     conflicts: set[tuple[str, ...]] = set()
     for key, group in grouped.items():
-        if block_aware:
-            geometries = {(run.parent_chrom, run.chrom, run.strand) for run in group}
-            if len(geometries) > 1 or any(
-                first[1] > second[0] or first[3] > second[2]
-                for first, second in pairwise(_exact_track_intervals(group))
-            ):
-                conflicts.add(key)
-            continue
         ordered = sorted(group, key=lambda r: (r.parent_chrom, r.parent_start, r.parent_end))
         if len({run.parent_chrom for run in ordered}) > 1 or len({run.chrom for run in ordered}) > 1:
             conflicts.add(key)
@@ -340,23 +325,14 @@ def _order_conflicts(
     return conflicts
 
 
-def _summarize_tracks(records: tuple[ParentMappedRun, ...]) -> _TrackSummary:
+def _summarize_tracks(records: tuple[ParentMappedRun, ...], block_aware: bool) -> _TrackSummary:
     """Summarize records by biological occurrence track.
 
     Rows sharing child node, species, child block, child occurrence, and copy ID
     are fragments or source anchors for one occurrence. Rows with different
     occurrence identities within one species are separate candidate copies.
     """
-    occurrence_keys = frozenset(
-        (
-            record.child_node,
-            record.species,
-            record.child_block_id,
-            record.child_occurrence_id,
-            record.copy_id,
-        )
-        for record in records
-    )
+    occurrence_keys = set()
     copy_ids_by_species: dict[str, set[str]] = defaultdict(set)
     species_copy_to_occurrences: dict[
         tuple[str, str], set[tuple[str, str, str, str, str]]
@@ -366,10 +342,11 @@ def _summarize_tracks(records: tuple[ParentMappedRun, ...]) -> _TrackSummary:
         key = (
             record.child_node,
             record.species,
-            record.child_block_id,
+            (record.source_block_id or record.child_block_id) if block_aware else record.child_block_id,
             record.child_occurrence_id,
             record.copy_id,
         )
+        occurrence_keys.add(key)
         copy_ids_by_species[record.species].add(record.copy_id)
         species_copy_to_occurrences[(record.species, record.copy_id)].add(key)
         if record.status == "duplicated":
@@ -380,7 +357,7 @@ def _summarize_tracks(records: tuple[ParentMappedRun, ...]) -> _TrackSummary:
         if len(keys) > 1
     }
     return _TrackSummary(
-        occurrence_keys,
+        frozenset(occurrence_keys),
         {species: frozenset(copy_ids) for species, copy_ids in copy_ids_by_species.items()},
         frozenset(duplicated_species),
         frozenset(repeated_copy_species),
@@ -419,7 +396,7 @@ def _biological_track_count(occurrences: Iterable[ReconciledOccurrence]) -> int:
                 occurrence.child_side,
                 occurrence.child_node,
                 occurrence.species,
-                occurrence.child_block_id,
+                occurrence.source_block_id or occurrence.child_block_id,
                 occurrence.child_occurrence_id,
                 occurrence.copy_id,
             )
@@ -449,13 +426,14 @@ def _classify(
     right: tuple[ParentMappedRun, ...],
     order_conflicts: set[tuple[str, ...]],
     config: ReconcileConfig,
+    issues: frozenset[str] = frozenset(),
 ) -> str:
     all_records = left + right
     statuses = {record: _evidence_status(record, config.block_aware) for record in all_records}
     usable_left = tuple(record for record in left if statuses[record] in {"unique", "duplicated"})
     usable_right = tuple(record for record in right if statuses[record] in {"unique", "duplicated"})
 
-    ambiguous = "ambiguous" in statuses.values()
+    ambiguous = "ambiguous" in statuses.values() or "competing_placement" in issues
     unaligned = "unaligned" in statuses.values()
     has_usable = bool(usable_left or usable_right)
     if not usable_left and not usable_right:
@@ -483,13 +461,13 @@ def _classify(
     if len(left_orientations) > 1 or len(right_orientations) > 1:
         conflict_types.append("orientation_conflict")
     if any(
-        _source_track(record, config.block_aware) in order_conflicts
+        _source_track(record) in order_conflicts
         for record in usable_left + usable_right
-    ):
+    ) or issues & {"order_reversal", "target_reuse"}:
         conflict_types.append("order_conflict")
 
-    left_summary = _summarize_tracks(usable_left)
-    right_summary = _summarize_tracks(usable_right)
+    left_summary = _summarize_tracks(usable_left, config.block_aware)
+    right_summary = _summarize_tracks(usable_right, config.block_aware)
     has_candidates = _has_species_level_duplication(left_summary) or _has_species_level_duplication(
         right_summary
     )
@@ -516,60 +494,43 @@ def _classify(
     return "shared_consistent"
 
 
-def _track_spans(records, config):
-    """Coarse membership follows collinear source tracks, including unresolved ones."""
-    tracks = defaultdict(list)
-    for run in records:
-        key = (
-            *_source_track(run, True), run.chrom, run.strand, run.parent_chrom, run.status,
-            run.inherited_barrier_status, run.inherited_barrier_reason,
-            run.current_edge_barrier_status, accepted_mapping(run),
-        )
-        tracks[key].append(run)
-    bounded = config.block_gap_policy == "bounded"
-    for track, runs in tracks.items():
-        intervals = iter(_exact_track_intervals(runs))
-        span_start, parent_end, span_child_start, child_end = next(intervals)
-        for start, end, child_start, next_child_end in intervals:
-            parent_gap, child_gap = start - parent_end, child_start - child_end
-            if (
-                min(parent_gap, child_gap) < 0
-                or (bounded and (parent_gap > config.max_merge_gap or child_gap > config.max_child_gap))
-            ):
-                yield span_start, parent_end, (*track, span_child_start)
-                span_start, span_child_start = start, child_start
-            parent_end, child_end = end, next_child_end
-        yield span_start, parent_end, (*track, span_child_start)
-
-
 def _sweep_chromosome(
     chrom: str,
     left: list[ParentMappedRun],
     right: list[ParentMappedRun],
     config: ReconcileConfig,
     order_conflicts: set[tuple[str, ...]],
+    segments=(),
+    issues=(),
 ) -> list[_Atom]:
     records = [("left", record) for record in left] + [("right", record) for record in right]
-    boundaries = sorted({point for _, record in records for point in (record.parent_start, record.parent_end)})
+    boundaries = {point for _, record in records for point in (record.parent_start, record.parent_end)}
     span_starts, span_ends = defaultdict(list), defaultdict(list)
-    if config.block_aware:
-        for start, end, track in _track_spans([run for _, run in records], config):
-            span_starts[start].append((start, end, track))
-            span_ends[end].append((start, end, track))
+    for segment in segments:
+        span_starts[segment.start].append(segment.segment_id)
+        span_ends[segment.end].append(segment.segment_id)
+    issue_starts, issue_ends = defaultdict(list), defaultdict(list)
+    for issue in issues:
+        boundaries.update((issue.start, issue.end))
+        issue_starts[issue.start].append(issue)
+        issue_ends[issue.end].append(issue)
     topology = set()
+    active_issues = set()
     starts: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
     ends: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
     for side, record in records:
         starts[record.parent_start].append((side, record))
         ends[record.parent_end].append((side, record))
-    active: dict[str, dict[tuple[str, str, str, str], ParentMappedRun]] = {
+    active: dict[str, dict[tuple[str, ...], ParentMappedRun]] = {
         "left": {},
         "right": {},
     }
     atoms: list[_Atom] = []
-    for start, end in pairwise(boundaries):
+    for start, end in pairwise(sorted(boundaries)):
         topology.difference_update(span_ends[start])
         topology.update(span_starts[start])
+        active_issues.difference_update(issue_ends[start])
+        active_issues.update(issue_starts[start])
         for side, record in ends[start]:
             active[side].pop(record.record_id, None)
         for side, record in starts[start]:
@@ -578,7 +539,9 @@ def _sweep_chromosome(
         right_active = tuple(sorted(active["right"].values(), key=_record_sort_key))
         if not left_active and not right_active:
             continue
-        classification = _classify(left_active, right_active, order_conflicts, config)
+        sources = {source_identity(run) for run in left_active + right_active} if active_issues else set()
+        local_issues = frozenset(issue.kind for issue in active_issues if issue.source in sources)
+        classification = _classify(left_active, right_active, order_conflicts, config, local_issues)
         atoms.append(
             _Atom(
                 chrom,
@@ -589,6 +552,7 @@ def _sweep_chromosome(
                 classification,
                 config.block_aware or end - start >= config.min_block_length,
                 topology=frozenset(topology),
+                projection_issues=local_issues,
             )
         )
     return atoms
@@ -801,6 +765,31 @@ def _mapping_quality(records: Iterable[ParentMappedRun], block_aware: bool) -> s
     return "unique"
 
 
+def summarize_local_evidence(evidence):
+    """Summarize spatial evidence without classifying disconnected rows as co-occurring."""
+    classes = {row.classification for row in evidence}
+    conflicts = classes & CONFLICT_REASONS.keys()
+    if len(conflicts) > 1:
+        classification = "complex"
+    elif conflicts:
+        classification = next(iter(conflicts))
+    elif "shared_consistent" in classes or {"left_only", "right_only"} <= classes:
+        classification = "shared_consistent"
+    else:
+        classification = next(iter(classes))
+    quality = effective_status(*(row.mapping_status for row in evidence))
+    return classification, quality
+
+
+def _local_quality(atom):
+    quality = _mapping_quality(atom.left + atom.right, True)
+    if atom.classification in {"ambiguous", "complex"} or atom.projection_issues & PLACEMENT_CONFLICTS:
+        return "ambiguous"
+    if atom.classification == "duplication_conflict":
+        return effective_status(quality, "duplicated")
+    return quality
+
+
 def _relationship(
     record: ParentMappedRun,
     group: list[_Atom],
@@ -852,6 +841,7 @@ def _project_occurrences(
     parent_chrom: str,
     *,
     block_aware: bool = False,
+    projection_issues=None,
 ) -> list[ReconciledOccurrence]:
     grouped: dict[tuple[object, ...], list[_ProjectedPiece]] = defaultdict(list)
     for record in records:
@@ -865,7 +855,6 @@ def _project_occurrences(
         if block_aware and status == "unaligned":
             continue
         side = "left" if record in left_runs else "right"
-        piece = _project_run_to_parent_block(record, block_start, block_end)
         key = (
             side,
             record.child_node,
@@ -876,8 +865,12 @@ def _project_occurrences(
             record.strand,
             record.copy_id,
             status,
+            record.source_block_id if block_aware else "",
         )
-        grouped[key].append(piece)
+        for start, end, issues in clip_issues(record, projection_issues or {}):
+            lo, hi = max(start, block_start), min(end, block_end)
+            if lo < hi and not issues & PLACEMENT_CONFLICTS:
+                grouped[key].append(_project_run_to_parent_block(record, lo, hi))
 
     coalesced: list[tuple[tuple[object, ...], list[_ProjectedPiece]]] = []
     for key, pieces in sorted(grouped.items()):
@@ -924,6 +917,7 @@ def _project_occurrences(
             strand,
             copy_id,
             status,
+            source_block_id,
         ) = key
         anchors = ",".join(sorted({piece.record.source_anchor_id for piece in pieces}))
         anc_start = min(piece.parent_start for piece in pieces)
@@ -954,6 +948,7 @@ def _project_occurrences(
                 child_node,
                 child_block_id,
                 child_occurrence_id,
+                source_block_id,
             )
         )
     return occurrences
@@ -1018,7 +1013,14 @@ def reconcile_node(
     if len(record_ids) != len(set(record_ids)):
         raise ValueError("duplicate record identity (child node/block/occurrence/source anchor)")
 
-    order_conflicts = _order_conflicts(all_runs, config.block_aware)
+    order_conflicts = set() if config.block_aware else _order_conflicts(all_runs)
+    segments, issues = analyze_projections(all_runs, config) if config.block_aware else ((), ())
+    segments_by_chrom, issues_by_chrom = defaultdict(list), defaultdict(list)
+    for segment in segments:
+        segments_by_chrom[segment.parent_chrom].append(segment)
+    for issue in issues:
+        issues_by_chrom[issue.parent_chrom].append(issue)
+    projection_issues = index_issues(issues)
     by_chrom: dict[str, dict[str, list[ParentMappedRun]]] = defaultdict(
         lambda: {"left": [], "right": []}
     )
@@ -1031,7 +1033,8 @@ def reconcile_node(
     for chrom in sorted(by_chrom):
         sides = by_chrom[chrom]
         atoms.extend(
-            _sweep_chromosome(chrom, sides["left"], sides["right"], config, order_conflicts)
+            _sweep_chromosome(chrom, sides["left"], sides["right"], config, order_conflicts,
+                              segments_by_chrom[chrom], issues_by_chrom[chrom])
         )
     if profile is not None:
         profile["atomic_sweep_and_classification"] += time.perf_counter() - stage_start
@@ -1075,6 +1078,7 @@ def reconcile_node(
     stage_start = time.perf_counter()
     blocks: list[ParentBlock] = []
     parent_gaps: list[ParentGap] = []
+    local_evidence: list[NodeBlock] = []
     occurrences: list[ReconciledOccurrence] = []
     provenance: list[ProvenanceRecord] = []
     for index, group in enumerate(groups, start=1):
@@ -1124,6 +1128,7 @@ def reconcile_node(
             parent_node,
             group[0].chrom,
             block_aware=config.block_aware,
+            projection_issues=projection_issues,
         )
         occurrences.extend(block_occurrences)
         classification = group[0].classification
@@ -1133,18 +1138,13 @@ def reconcile_node(
                 ParentGap(block_id, parent_node, first.chrom, first.end, second.start)
                 for first, second in pairwise(group) if first.end < second.start
             )
-            if len(group) > 1:
-                classification = _classify(tuple(r for r in records if r in left_run_set),
-                                           tuple(r for r in records if r not in left_run_set),
-                                           order_conflicts, config)
-                conflict_types = {atom.classification for atom in group if atom.classification in CONFLICT_REASONS}
-                if classification in CONFLICT_REASONS:
-                    conflict_types.add(classification)
-                if conflict_types:
-                    classification = "complex" if len(conflict_types) > 1 else next(iter(conflict_types))
-            if classification in {"ambiguous", "complex", "duplication_conflict"}:
-                quality = effective_status(quality, "duplicated" if classification == "duplication_conflict"
-                                           else "ambiguous")
+            evidence = [
+                NodeBlock(block_id, parent_node, atom.chrom, atom.start, atom.end, atom.classification,
+                          _local_quality(atom))
+                for atom in group
+            ]
+            local_evidence.extend(evidence)
+            classification, quality = summarize_local_evidence(evidence)
         blocks.append(
             ParentBlock(
                 block_id,
@@ -1296,6 +1296,9 @@ def reconcile_node(
         statistics,
         tuple(block for block in blocks if block.parent_end - block.parent_start >= config.min_block_length),
         tuple(parent_gaps),
+        segments,
+        issues,
+        tuple(local_evidence),
     )
 
 

@@ -32,6 +32,8 @@ from .io import (
     write_parent_blocks,
     write_parent_gaps,
     write_parent_runs,
+    write_projection_issues,
+    write_projection_segments,
     write_provenance,
     write_reconciled_occurrences,
     write_summary,
@@ -109,15 +111,15 @@ def _validate_parent(args: argparse.Namespace) -> int:
 
 
 def _reconcile(args: argparse.Namespace) -> int:
-    from .block_inputs import namespace_hypothesis, normalize_edge_runs, read_source
+    from .block_inputs import read_source
 
     def read_side(side, child):
         path = Path(getattr(args, f"{side}_runs") or getattr(args, f"{side}_source"))
         if getattr(args, f"{side}_runs"):
-            return [namespace_hypothesis(run) for run in read_parent_runs(path)], {str(path): checksum(path.read_bytes())}
+            return read_parent_runs(path), {str(path): checksum(path.read_bytes())}
         spec = json.loads(path.read_text())
         _, runs, files = read_source(spec, path.parent, child, args.parent_node)
-        return ([row.to_parent_mapped_run() for row in normalize_edge_runs(runs)],
+        return ([row.to_parent_mapped_run() for row in runs],
                 {str(file): checksum(file.read_bytes()) for file in (path, *files)})
 
     left, left_sources = read_side("left", args.left_node)
@@ -159,6 +161,8 @@ def _reconcile(args: argparse.Namespace) -> int:
         "parent_gaps": Path(f"{prefix}.parent_gaps.tsv"),
         "left_mapping_evidence": Path(f"{prefix}.left_mapping_evidence.tsv"),
         "right_mapping_evidence": Path(f"{prefix}.right_mapping_evidence.tsv"),
+        "projection_segments": Path(f"{prefix}.projection_segments.tsv"),
+        "projection_issues": Path(f"{prefix}.projection_issues.tsv"),
         "summary": Path(f"{prefix}.summary.json"),
     }
     write_parent_blocks(paths["blocks"], result.blocks)
@@ -170,6 +174,8 @@ def _reconcile(args: argparse.Namespace) -> int:
     write_parent_gaps(paths["parent_gaps"], result.parent_gaps)
     write_parent_runs(paths["left_mapping_evidence"], sorted(left, key=lambda run: run.record_id))
     write_parent_runs(paths["right_mapping_evidence"], sorted(right, key=lambda run: run.record_id))
+    write_projection_segments(paths["projection_segments"], result.projection_segments)
+    write_projection_issues(paths["projection_issues"], result.projection_issues)
 
     class_counts = Counter(atom.classification for atom in result.atomic_intervals)
     class_bp: dict[str, int] = defaultdict(int)
