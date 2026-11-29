@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from hal_multisynteny import audit_workflow
-from hal_multisynteny.audit_workflow import (
+from tree_synteny import audit_workflow
+from tree_synteny.audit_workflow import (
     AuditWorkflowError,
     assess_audit,
     plan_audit,

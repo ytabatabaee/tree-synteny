@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from hal_multisynteny.extract import NativeSegmentExtractor
-from hal_multisynteny.models import NodeBlock, ParentMappedRun
-from hal_multisynteny.reconcile import ReconcileConfig, reconcile_node
+from tree_synteny.extract import NativeSegmentExtractor
+from tree_synteny.models import NodeBlock, ParentMappedRun
+from tree_synteny.reconcile import ReconcileConfig, reconcile_node
 
 
 def _native_stub(rows):

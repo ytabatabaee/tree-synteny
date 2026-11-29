@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections import Counter, defaultdict
 from dataclasses import asdict
@@ -100,10 +101,19 @@ def _validate_parent(args: argparse.Namespace) -> int:
 
 
 def _reconcile(args: argparse.Namespace) -> int:
-    left_path = Path(args.left_runs)
-    right_path = Path(args.right_runs)
-    left = read_parent_runs(left_path)
-    right = read_parent_runs(right_path)
+    from .block_inputs import namespace_hypothesis, normalize_edge_runs, read_source
+
+    def read_side(side, child):
+        path = Path(getattr(args, f"{side}_runs") or getattr(args, f"{side}_source"))
+        if getattr(args, f"{side}_runs"):
+            return [namespace_hypothesis(run) for run in read_parent_runs(path)], {str(path): checksum(path.read_bytes())}
+        spec = json.loads(path.read_text())
+        _, runs, files = read_source(spec, path.parent, child, args.parent_node)
+        return ([row.to_parent_mapped_run() for row in normalize_edge_runs(runs)],
+                {str(file): checksum(file.read_bytes()) for file in (path, *files)})
+
+    left, left_sources = read_side("left", args.left_node)
+    right, right_sources = read_side("right", args.right_node)
     for label, records in (("left", left), ("right", right)):
         errors, warnings = validate_parent_runs(records, args.parent_node)
         if errors:
@@ -118,6 +128,7 @@ def _reconcile(args: argparse.Namespace) -> int:
         gap_tolerant=args.gap_tolerant,
         copy_id_scope=args.copy_id_scope,
         guide_tree_id=args.guide_tree_id,
+        block_aware=True,
     )
     result = reconcile_node(
         left,
@@ -131,6 +142,7 @@ def _reconcile(args: argparse.Namespace) -> int:
     prefix.parent.mkdir(parents=True, exist_ok=True)
     paths = {
         "blocks": Path(f"{prefix}.blocks.tsv"),
+        "final_blocks": Path(f"{prefix}.final_blocks.tsv"),
         "occurrences": Path(f"{prefix}.occurrences.tsv"),
         "atomic_intervals": Path(f"{prefix}.atomic_intervals.tsv"),
         "provenance": Path(f"{prefix}.provenance.tsv"),
@@ -138,6 +150,7 @@ def _reconcile(args: argparse.Namespace) -> int:
         "summary": Path(f"{prefix}.summary.json"),
     }
     write_parent_blocks(paths["blocks"], result.blocks)
+    write_parent_blocks(paths["final_blocks"], result.final_blocks)
     write_reconciled_occurrences(paths["occurrences"], result.occurrences)
     write_atomic_intervals(paths["atomic_intervals"], result.atomic_intervals)
     write_provenance(paths["provenance"], result.provenance)
@@ -173,8 +186,10 @@ def _reconcile(args: argparse.Namespace) -> int:
                 "copy_id_scope": args.copy_id_scope,
             },
             "input_checksums": {
-                "left_sha256": checksum(left_path.read_bytes()),
-                "right_sha256": checksum(right_path.read_bytes()),
+                **({"left_sha256": next(iter(left_sources.values()))} if args.left_runs else {}),
+                **({"right_sha256": next(iter(right_sources.values()))} if args.right_runs else {}),
+                "left_sources": left_sources,
+                "right_sources": right_sources,
             },
             "counts": {
                 "left_input_records": len(left),
@@ -257,6 +272,7 @@ def _run_tree(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             backend=args.backend,
             fake_mappings=args.fake_mappings,
+            saved_edges=args.saved_edges,
             hal=args.hal,
             leaf_init=args.leaf_init,
             hal_synteny_min_block_size=args.hal_synteny_min_block_size,
@@ -289,6 +305,13 @@ def _query_descendants(args: argparse.Namespace) -> int:
     records = get_descendant_occurrences(args.run_dir, args.node, args.block_id,
                                          leaves=args.leaf, interval=interval)
     print(json.dumps(records, indent=2, sort_keys=True))
+    return 0
+
+
+def _export_descendants(args):
+    from .families import export_descendants
+
+    export_descendants(args.run_dir, args.output)
     return 0
 
 
@@ -381,7 +404,7 @@ def _assess_audit(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="hal-multisynteny")
+    parser = argparse.ArgumentParser(prog="tree-synteny")
     parser.add_argument("--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -409,9 +432,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     reconcile.add_argument("--parent-node", required=True)
     reconcile.add_argument("--left-node", required=True)
-    reconcile.add_argument("--left-runs", required=True)
+    left = reconcile.add_mutually_exclusive_group(required=True)
+    left.add_argument("--left-runs")
+    left.add_argument("--left-source", help="JSON descriptor for a saved edge source")
     reconcile.add_argument("--right-node", required=True)
-    reconcile.add_argument("--right-runs", required=True)
+    right = reconcile.add_mutually_exclusive_group(required=True)
+    right.add_argument("--right-runs")
+    right.add_argument("--right-source", help="JSON descriptor for a saved edge source")
     reconcile.add_argument("--output-prefix", required=True)
     reconcile.add_argument("--min-block-length", type=int, default=50)
     reconcile.add_argument("--boundary-tolerance", type=int, default=1)
@@ -464,16 +491,17 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--resume", action="store_true")
     run.add_argument("--force-node")
     run.add_argument("--dry-run", action="store_true")
-    run.add_argument("--backend", choices=("fake", "hal", "hal-psl-conservative", "hal-psl-piecewise", "hal-synteny-overlay", "hal-native-segments"), default="fake")
+    run.add_argument("--backend", choices=("fake", "saved", "hal", "hal-psl-conservative", "hal-psl-piecewise", "hal-synteny-overlay", "hal-native-segments"), default="fake")
     run.add_argument("--fake-mappings")
-    run.add_argument("--leaf-init", choices=("supplied", "native", "halsynteny"), default="supplied")
+    run.add_argument("--saved-edges", help="JSON manifest of saved PSL, ChainNet, or exact TSV edges")
+    run.add_argument("--leaf-init", choices=("supplied", "saved", "native", "halsynteny"), default="supplied")
     run.add_argument("--hal-synteny-min-block-size", type=int, default=50)
     run.add_argument("--hal-synteny-max-anchor-distance", type=int, default=1000)
     run.add_argument("--close-unmerged-threshold", type=int, default=1000)
     run.add_argument("--downward-refinement", action="store_true",
                      help="split descendants using stored runs after upward common refinement")
-    run.add_argument("--reconciliation-policy", choices=("common-refinement", "segment-chaining", "anchor-chaining"),
-                     default="common-refinement", help="atomic preservation policy for upward reconciliation")
+    run.add_argument("--reconciliation-policy", choices=("block-aware", "common-refinement", "segment-chaining", "anchor-chaining"),
+                     default="block-aware", help="atomic preservation policy for upward reconciliation")
     run.add_argument("--native-index-dir", help="validated SQLite native-segment index directory")
     run.add_argument("--region-chrom", help="bounded parent-region chromosome")
     run.add_argument("--region-start", type=int, help="bounded parent-region start")
@@ -496,6 +524,11 @@ def build_parser() -> argparse.ArgumentParser:
     query.add_argument("--end", type=int)
     query.set_defaults(func=_query_descendants)
     downward.set_defaults(func=_refine_downward)
+
+    descendants = subparsers.add_parser("export-descendants", help="stream exact family descendant support as TSV")
+    descendants.add_argument("--run-dir", required=True)
+    descendants.add_argument("--output", required=True)
+    descendants.set_defaults(func=_export_descendants)
 
     visualize = subparsers.add_parser("visualize-run", help="render a stored upward/downward run as self-contained HTML")
     visualize.add_argument("--run-dir", required=True)

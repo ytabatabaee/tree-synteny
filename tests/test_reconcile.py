@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from hal_multisynteny.cli import main
-from hal_multisynteny.io import PARENT_RUN_FIELDS, read_parent_runs, validate_parent_runs
-from hal_multisynteny.models import ParentMappedRun
-from hal_multisynteny.reconcile import (
+from tree_synteny.cli import main
+from tree_synteny.io import PARENT_RUN_FIELDS, read_parent_runs, validate_parent_runs
+from tree_synteny.models import ParentMappedRun
+from tree_synteny.reconcile import (
     ReconcileConfig,
     _Atom,
     _project_run_to_parent_block,
@@ -952,7 +952,7 @@ def test_cli_outputs_summary_and_byte_repeatability(tmp_path):
         )]
         generated.append([path.read_bytes() for path in files])
         summary = json.loads((tmp_path / f"{prefix_name}.summary.json").read_text())
-        assert summary["version"] == "0.4.0"
+        assert summary["version"] == "0.5.0"
         assert summary["counts"]["blocks"] == 1
         assert summary["guide_tree_id"] == "tree-sha256:example"
         assert summary["parameters"]["copy_id_scope"] == "local"
@@ -970,13 +970,13 @@ def test_cli_validation_error(tmp_path):
 def test_release_integrity_files_and_documentation():
     root = Path(__file__).resolve().parents[1]
     consistency_doc = root / "docs" / "HALSYNTENY_CONSISTENCY.md"
-    workflow = root / ".github" / "workflows" / "tests.yml"
+    workflow = root / ".github" / "workflows" / "ci.yml"
     readme = (root / "README.md").read_text(encoding="utf-8")
     workflow_text = workflow.read_text(encoding="utf-8") if workflow.exists() else ""
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
 
     assert consistency_doc.exists(), "missing docs/HALSYNTENY_CONSISTENCY.md"
-    assert workflow.exists(), "missing .github/workflows/tests.yml"
+    assert workflow.exists(), "missing .github/workflows/ci.yml"
     links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", readme)
     assert "docs/HALSYNTENY_CONSISTENCY.md" in links, (
         "README does not link to docs/HALSYNTENY_CONSISTENCY.md"
@@ -986,11 +986,19 @@ def test_release_integrity_files_and_documentation():
     )
     for version in ("3.10", "3.11", "3.12"):
         assert version in workflow_text, f"workflow does not include Python {version}"
-    for command in ("python -m ruff check .", 'python -m pytest -m "not hal"', "python -m build"):
+    for command in (
+        "tree-synteny --version",
+        "hal-multisynteny --version",
+        "python -m ruff check .",
+        'python -m pytest -m "not hal"',
+        "python -m build",
+        "micromamba run -n hal-ci python -m pytest -m hal",
+    ):
         assert command in workflow_text, f"workflow does not run {command}"
-    assert "--copy-id-scope local" in readme, "README does not document local copy scope"
-    assert "--copy-id-scope global" in readme, "README does not document global copy scope"
-    assert 'choices=("local", "global")' in (root / "src/hal_multisynteny/cli.py").read_text(
+    details = (root / "docs/RECONCILIATION.md").read_text(encoding="utf-8")
+    assert "--copy-id-scope local" in details
+    assert "--copy-id-scope global" in details
+    assert 'choices=("local", "global")' in (root / "src/tree_synteny/cli.py").read_text(
         encoding="utf-8"
     ), "CLI parser does not expose both copy-id scopes"
-    assert 'version = "0.4.0"' in pyproject, "project version changed from 0.4.0"
+    assert 'version = "0.5.0"' in pyproject, "project version changed from 0.5.0"

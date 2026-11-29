@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Renamed the tool to TreeSynteny and retained CLI and import compatibility.
+- Added block-aware saved PSL and ChainNet inputs, exact compact ancestry links, and finalized global family exports.
+- Added boundary closure over accepted edges and separate unresolved mapping evidence. Upward schema is now 0.9.0 and finalized schema is 2.
+
 ## Next validation milestone - Unreleased
 
 - Audit preserved Palaeognathae direct-edge PSL multiplicity, source atom coverage,

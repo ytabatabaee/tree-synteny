@@ -1,10 +1,13 @@
 # Checkpoint Schema
 
+Current upward schema: 0.9.0. Current finalized schema: 2. Earlier checkpoints need to be rebuilt. See [reconciliation outputs](RECONCILIATION.md) for the finalized tables.
+
 Each completed node package is written under `nodes/<node_id>/`:
 
 ```text
 blocks.tsv
 node_occurrences.tsv
+ancestry_links.tsv
 leaf_occurrences.tsv
 atomic_intervals.tsv
 provenance.tsv
@@ -82,16 +85,8 @@ and current-edge barrier reason. Changing this backend or policy makes older
 piecewise checkpoints stale; these artifacts describe geometric fragments and
 do not resolve biological copies.
 
-## Common refinement and downward outputs (0.8.0)
+## Finalized outputs
 
-Upward schema 0.8.0 requires common refinement in the tree runner: no adjacent
-atomic intervals are merged. The run identity includes downward schema/policy 1
-and `common-refinement-atoms-v1`, even when the optional downward pass is disabled.
-Old upward schemas and policy identities are stale and must be recomputed.
+Upward schema 0.9.0 records the reconciliation policy and the identity of each saved mapping input. Both ancestry modes store the exact immediate links in `ancestry_links.tsv`. Internal compact `leaf_occurrences.tsv` tables have headers only.
 
-The optional `downward/` package has separate schema/policy identity, a checksum
-for every upward node manifest, output checksums for all refined node files, and
-one atomic COMPLETE marker for the whole tree. Upward output packages are never
-modified by refinement. Resume rejects changed policy, input manifests or output
-bytes. See [DOWNWARD_REFINEMENT.md](DOWNWARD_REFINEMENT.md) for projection,
-provenance, file layout and statistics definitions.
+The `downward/` package uses schema 2 and policy 2, with identity `accepted-boundary-closure-v2`. It records every upward node manifest checksum and checksums for the refined pieces, family definitions and support tables. Resume rejects changes to identity or outputs. See [boundary refinement](DOWNWARD_REFINEMENT.md).

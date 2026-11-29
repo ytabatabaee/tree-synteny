@@ -5,10 +5,10 @@ from dataclasses import replace
 
 from test_psl_extract import fake_extractor
 
-from hal_multisynteny.io import read_edge_mapping_runs, write_edge_mapping_runs
-from hal_multisynteny.models import NodeBlock
-from hal_multisynteny.psl_extract import HalPslPiecewiseExtractor
-from hal_multisynteny.reconcile import ReconcileConfig, _Atom, merge_decision, reconcile_node
+from tree_synteny.io import read_edge_mapping_runs, write_edge_mapping_runs
+from tree_synteny.models import NodeBlock
+from tree_synteny.psl_extract import HalPslPiecewiseExtractor
+from tree_synteny.reconcile import ReconcileConfig, _Atom, merge_decision, reconcile_node
 
 
 def _psl(block: str, q0: int, q1: int, t0: int, t1: int, strand: str = "++", target: str = "chrP") -> str:
@@ -175,7 +175,7 @@ def test_empty_piecewise_extraction_does_not_invoke_hal(tmp_path, monkeypatch):
     extractor = _extractor(tmp_path, "")
     def forbidden(*args, **kwargs):
         raise AssertionError("HAL was invoked for empty piecewise input")
-    monkeypatch.setattr("hal_multisynteny.psl_extract.subprocess.run", forbidden)
+    monkeypatch.setattr("tree_synteny.psl_extract.subprocess.run", forbidden)
     result = extractor.extract("q", "p", "Q", "P", ())
     assert result.backend == "hal-psl-piecewise"
     assert not result.runs and not result.unmapped

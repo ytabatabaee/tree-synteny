@@ -3,9 +3,9 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "hal-multisynteny"
-version = "0.4.0"
-description = "Prototype ancestry-aware multi-genome synteny block construction for HAL alignments"
+name = "tree-synteny"
+version = "0.5.0"
+description = "Tree-aware reconciliation of multispecies synteny blocks"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -27,14 +27,15 @@ test = ["pytest>=8"]
 dev = ["build>=1", "pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
-hal-multisynteny = "hal_multisynteny.cli:main"
+tree-synteny = "tree_synteny.cli:main"
+hal-multisynteny = "tree_synteny.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/ytabatabaee/hal-multisynteny"
-Issues = "https://github.com/ytabatabaee/hal-multisynteny/issues"
+Homepage = "https://github.com/ytabatabaee/tree-synteny"
+Issues = "https://github.com/ytabatabaee/tree-synteny/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/hal_multisynteny"]
+packages = ["src/tree_synteny", "src/hal_multisynteny"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [

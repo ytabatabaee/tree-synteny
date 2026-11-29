@@ -3,7 +3,7 @@
 Start with the fake four-leaf example:
 
 ```bash
-hal-multisynteny run-tree \
+tree-synteny run-tree \
   --tree examples/pilot_tree/pilot.nwk \
   --node-map examples/pilot_tree/node-map.tsv \
   --leaf-blocks examples/pilot_tree/leaf-blocks \
@@ -23,18 +23,18 @@ For a real small bird or fish clade, prepare:
 Template:
 
 ```bash
-hal-multisynteny hal-info \
+tree-synteny hal-info \
   --hal alignment.hal \
   --metadata-level basic \
   --output pilot-hal-info.json
 
-hal-multisynteny validate-tree \
+tree-synteny validate-tree \
   --tree pilot.nwk \
   --node-map node-map.tsv \
   --hal alignment.hal \
   --output traversal-plan.json
 
-hal-multisynteny run-tree \
+tree-synteny run-tree \
   --hal alignment.hal \
   --tree pilot.nwk \
   --node-map node-map.tsv \

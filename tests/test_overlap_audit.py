@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from test_psl_piecewise import _extract, _extractor, _psl
 
-from hal_multisynteny.audit import AuditBlock
-from hal_multisynteny.overlap_audit import analyze_block, audit_preserved_psl
-from hal_multisynteny.source_diagnostic import parse_psl_record
-from hal_multisynteny.utils import sha256_file
+from tree_synteny.audit import AuditBlock
+from tree_synteny.overlap_audit import analyze_block, audit_preserved_psl
+from tree_synteny.source_diagnostic import parse_psl_record
+from tree_synteny.utils import sha256_file
 
 
 def records(*rows):

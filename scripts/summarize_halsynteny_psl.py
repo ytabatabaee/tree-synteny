@@ -9,7 +9,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from hal_multisynteny.extract import parse_halsynteny_psl
+from tree_synteny.extract import parse_halsynteny_psl
 
 
 def summarize(path: Path, *, child: str, parent: str, chrom: str, start: int, end: int) -> dict[str, object]:

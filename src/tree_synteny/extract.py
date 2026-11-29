@@ -71,6 +71,11 @@ def parse_halsynteny_psl(
     alternatives of that family; partially overlapping query chains remain
     separate families and are marked duplicated when they overlap.
     """
+    return _leaf_blocks_from_rows(parse_halsynteny_rows(text), child_node, parent_node, command)
+
+
+def parse_halsynteny_rows(text: str, *, oriented_arrays: bool = False) -> list[dict[str, object]]:
+    """Decode paired forward-coordinate components from saved halSynteny PSL."""
     rows: list[dict[str, object]] = []
     for line_number, raw in enumerate(text.splitlines(), start=1):
         stripped = raw.strip()
@@ -115,21 +120,25 @@ def parse_halsynteny_psl(
             q_intervals.append((q0, q1)); t_intervals.append((t0, t1))
         if any(a[1] > b[0] for a, b in pairwise(sorted(q_intervals))) or any(a[1] > b[0] for a, b in pairwise(sorted(t_intervals))):
             raise ExtractionError(f"halSynteny PSL line {line_number}: overlapping or out-of-order components")
+        q_forward_order = oriented_arrays or all(a + size <= b for a, b, size in
+                                               zip(qstarts, qstarts[1:], sizes, strict=False))
+        t_forward_order = oriented_arrays or all(a + size <= b for a, b, size in
+                                               zip(tstarts, tstarts[1:], sizes, strict=False))
         q_raw_order_valid = all(
-            (a + size <= b) if qstrand == "+" else (b + size <= a)
+            (a + size <= b) if qstrand == "+" or q_forward_order else (b + size <= a)
             for a, b, size in zip(qstarts, qstarts[1:], sizes, strict=False)
         )
         t_raw_order_valid = all(
-            (a + size <= b) if tstrand == "+" else (b + size <= a)
+            (a + size <= b) if tstrand == "+" or t_forward_order else (b + size <= a)
             for a, b, size in zip(tstarts, tstarts[1:], sizes, strict=False)
         )
         if not q_raw_order_valid or not t_raw_order_valid:
             raise ExtractionError(f"halSynteny PSL line {line_number}: component ordering is inconsistent with strand")
         expected_q_gaps = [next_start - (start + size) for start, next_start, size in zip(qstarts, qstarts[1:], sizes, strict=False)]
         expected_t_gaps = [next_start - (start + size) for start, next_start, size in zip(tstarts, tstarts[1:], sizes, strict=False)]
-        if qstrand == "-":
+        if qstrand == "-" and not q_forward_order:
             expected_q_gaps = [start - (next_start + size) for start, next_start, size in zip(qstarts, qstarts[1:], sizes, strict=False)]
-        if tstrand == "-":
+        if tstrand == "-" and not t_forward_order:
             expected_t_gaps = [start - (next_start + size) for start, next_start, size in zip(tstarts, tstarts[1:], sizes, strict=False)]
         if qins != sum(gap > 0 for gap in expected_q_gaps) or qbases != sum(max(gap, 0) for gap in expected_q_gaps):
             raise ExtractionError(f"halSynteny PSL line {line_number}: query insertion counts disagree with components")
@@ -142,7 +151,7 @@ def parse_halsynteny_psl(
         rows.append({"fields": tuple(fields), "qkey": (fields[9], qsize, tuple(q_intervals)),
                      "qname": fields[9], "tname": fields[13], "q_intervals": tuple(q_intervals),
                      "t_intervals": tuple(t_intervals), "strand": "+" if qstrand == tstrand else "-"})
-    return _leaf_blocks_from_rows(rows, child_node, parent_node, command)
+    return rows
 
 
 def _leaf_blocks_from_rows(rows, child_node, parent_node, command):
@@ -738,7 +747,7 @@ class HalEdgeExtractor:
                 if not raw.strip():
                     continue
                 parts = raw.rstrip("\n").split("\t")
-                if len(parts) < 6:
+                if len(parts) != 6:
                     raise ExtractionError(
                         f"unsupported halLiftover BED output at line {line_number}: expected BED6"
                     )
@@ -777,11 +786,11 @@ class HalEdgeExtractor:
             unique_mappings = sorted(
                 {(chrom, start, end, strand) for _line, chrom, start, end, strand in distinct}
             )
-            status = "unique" if len(unique_mappings) == 1 else "duplicated"
+            status = "unique" if len(unique_mappings) == 1 else "ambiguous"
             for alternative_index, (chrom, parent_start, parent_end, strand) in enumerate(
                 unique_mappings, start=1
             ):
-                copy_id = "1" if status == "unique" else str(alternative_index)
+                copy_id = "1" if status == "unique" else ""
                 runs.append(
                     EdgeMappingRun(
                         child_node,
@@ -800,6 +809,8 @@ class HalEdgeExtractor:
                         f"{child_node}:{block.block_id}:halLiftover:{alternative_index}",
                         "halLiftover",
                         json.dumps(command),
+                        hypothesis_id=(f"{child_node}->{parent_node}:{name}:BED:{alternative_index}"
+                                       if status == "ambiguous" else ""),
                     )
                 )
         for block in blocks:

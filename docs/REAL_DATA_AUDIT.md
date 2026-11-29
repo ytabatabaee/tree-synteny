@@ -40,27 +40,27 @@ blocks.
 ## Commands
 
 ```bash
-hal-multisynteny plan-audit \
+tree-synteny plan-audit \
   --config vgp-birds-audit.json \
   --output results/vgp-birds/audit-plan.json
 
-hal-multisynteny sample-intervals \
+tree-synteny sample-intervals \
   --config vgp-birds-audit.json \
   --plan results/vgp-birds/audit-plan.json \
   --output-dir results/vgp-birds/sampled-blocks
 
-hal-multisynteny run-audit \
+tree-synteny run-audit \
   --config vgp-birds-audit.json \
   --plan results/vgp-birds/audit-plan.json \
   --sampled-blocks results/vgp-birds/sampled-blocks \
   --output-dir results/vgp-birds/audit-results \
   --resume
 
-hal-multisynteny summarize-audit \
+tree-synteny summarize-audit \
   --audit-dir results/vgp-birds/audit-results \
   --output-prefix results/vgp-birds/vgp-birds
 
-hal-multisynteny assess-audit \
+tree-synteny assess-audit \
   --summary results/vgp-birds/vgp-birds.summary.json \
   --output results/vgp-birds/vgp-birds.readiness.md
 ```

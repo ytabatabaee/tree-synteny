@@ -11,16 +11,16 @@ from types import SimpleNamespace
 import pytest
 from test_psl_extract import capture, extract, fake_extractor
 
-from hal_multisynteny.extract import FakeEdgeExtractor
-from hal_multisynteny.io import (
+from tree_synteny.extract import FakeEdgeExtractor
+from tree_synteny.io import (
     read_edge_mapping_runs,
     read_parent_runs,
     write_edge_mapping_runs,
     write_parent_runs,
 )
-from hal_multisynteny.models import EdgeMappingRun, NodeBlock
-from hal_multisynteny.psl_extract import HalPslConservativeExtractor, edge_block_state
-from hal_multisynteny.reconcile import (
+from tree_synteny.models import EdgeMappingRun, NodeBlock
+from tree_synteny.psl_extract import HalPslConservativeExtractor, edge_block_state
+from tree_synteny.reconcile import (
     BarrierInvariantError,
     ReconcileConfig,
     _Atom,
@@ -28,7 +28,7 @@ from hal_multisynteny.reconcile import (
     merge_decision,
     reconcile_node,
 )
-from hal_multisynteny.runner import (
+from tree_synteny.runner import (
     CheckpointError,
     NodePackage,
     RunTreeConfig,
@@ -139,8 +139,8 @@ def test_runtime_invariant_and_optimized_python(tmp_path, kind):
     with pytest.raises(BarrierInvariantError):
         _validate_barrier_group([valid, valid], (run,))
     code = (
-        "from hal_multisynteny.reconcile import _Atom, _validate_barrier_group, BarrierInvariantError\n"
-        f"from hal_multisynteny.models import ParentMappedRun\nr={run!r}\n"
+        "from tree_synteny.reconcile import _Atom, _validate_barrier_group, BarrierInvariantError\n"
+        f"from tree_synteny.models import ParentMappedRun\nr={run!r}\n"
         "a=_Atom('chrP',0,10,(r,),(),'left_only',True)\n"
         "try: _validate_barrier_group([a],(r,))\n"
         "except BarrierInvariantError: print('runtime barrier enforced')\n"
@@ -201,7 +201,7 @@ def test_mixed_raw_effective_accounting_uses_blocks_not_components(tmp_path):
 
 
 def test_all_documented_classifications_have_an_explicit_policy():
-    from hal_multisynteny.reconcile import CLASSIFICATIONS
+    from tree_synteny.reconcile import CLASSIFICATIONS
     expected = {name: ("ambiguous" if name in {"ambiguous", "complex"} else
                         "duplicated" if name == "duplication_conflict" else "unique") for name in CLASSIFICATIONS}
     for name, status in expected.items():
@@ -211,8 +211,8 @@ def test_all_documented_classifications_have_an_explicit_policy():
 
 def test_two_level_duplication_checkpoint_resume_and_leaf_copies(tmp_path, monkeypatch):
     """Known leaf copies co-map below, then one PSL path maps the duplicated node."""
-    from hal_multisynteny import psl_extract, runner
-    from hal_multisynteny.utils import sha256_file
+    from tree_synteny import psl_extract, runner
+    from tree_synteny.utils import sha256_file
 
     ex = fake_extractor(tmp_path, "")
     tool = tmp_path / "halLiftover"

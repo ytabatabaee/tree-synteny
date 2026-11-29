@@ -68,7 +68,7 @@ pilots:
 - current lack of a proven genuine duplication case from the hand-written MAF
   fixture.
 
-`hal-multisynteny audit-liftover` records raw BED output for every input block
+`tree-synteny audit-liftover` records raw BED output for every input block
 and classifies each block as `unique_full_length`, `multi_full_length`,
 `unmapped`, `split`, `gapped_or_length_changed`, or `invalid_output`. The audit
 preserves rejected fragments and writes HAL/tool versions, the exact command,

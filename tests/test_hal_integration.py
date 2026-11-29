@@ -10,19 +10,19 @@ from pathlib import Path
 
 import pytest
 
-from hal_multisynteny.audit import audit_liftover
-from hal_multisynteny.audit_workflow import (
+from tree_synteny.audit import audit_liftover
+from tree_synteny.audit_workflow import (
     assess_audit,
     plan_audit,
     run_audit,
     sample_intervals,
     summarize_audit,
 )
-from hal_multisynteny.extract import ExtractionError, HalEdgeExtractor
-from hal_multisynteny.hal import inspect_hal
-from hal_multisynteny.models import NodeBlock
-from hal_multisynteny.runner import RunTreeConfig, load_package, run_tree
-from hal_multisynteny.tree import build_traversal_plan
+from tree_synteny.extract import ExtractionError, HalEdgeExtractor
+from tree_synteny.hal import inspect_hal
+from tree_synteny.models import NodeBlock
+from tree_synteny.runner import RunTreeConfig, load_package, run_tree
+from tree_synteny.tree import build_traversal_plan
 from scripts.validate_tiny_hal_outputs import validate_audits, validate_run
 
 pytestmark = pytest.mark.hal
@@ -266,8 +266,8 @@ def test_tiny_hal_sampled_audit_workflow(tiny_hal_manifest, tmp_path):
 
 def test_real_hal_psl_orientation_and_record_boundaries(tmp_path):
     """Import controlled MAF and check actual HAL writer output, not a PSL generator."""
-    from hal_multisynteny.audit import AuditBlock
-    from hal_multisynteny.source_diagnostic import classify_source_mapping, read_source_psl
+    from tree_synteny.audit import AuditBlock
+    from tree_synteny.source_diagnostic import classify_source_mapping, read_source_psl
 
     if not shutil.which("maf2hal") or not shutil.which("halLiftover"):
         pytest.skip("HAL command-line tools are not installed")
@@ -317,9 +317,9 @@ def test_real_hal_psl_orientation_and_record_boundaries(tmp_path):
 def test_tiny_hal_halsynteny_and_conservative_internal_edges(tiny_hal_manifest, tmp_path, monkeypatch):
     from dataclasses import replace
 
-    from hal_multisynteny import psl_extract
-    from hal_multisynteny.io import read_edge_mapping_runs
-    from hal_multisynteny.runner import CheckpointError
+    from tree_synteny import psl_extract
+    from tree_synteny.io import read_edge_mapping_runs
+    from tree_synteny.runner import CheckpointError
 
     if not shutil.which("halSynteny"):
         pytest.skip("halSynteny is not installed")
@@ -358,8 +358,8 @@ def test_tiny_hal_halsynteny_and_conservative_internal_edges(tiny_hal_manifest, 
 
 
 def test_real_hal_single_record_preserves_inherited_duplication(tiny_hal_manifest):
-    from hal_multisynteny.psl_extract import HalPslConservativeExtractor
-    from hal_multisynteny.reconcile import ReconcileConfig, reconcile_node
+    from tree_synteny.psl_extract import HalPslConservativeExtractor
+    from tree_synteny.reconcile import ReconcileConfig, reconcile_node
 
     extractor = HalPslConservativeExtractor(tiny_hal_manifest["_hal_path"])
     block = NodeBlock("known-descendant-duplication", "A", "chrA", 0, 10, "duplication_conflict", "duplicated")

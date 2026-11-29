@@ -5,7 +5,7 @@ technical fixture for checkpointing, propagation, and deterministic traversal;
 it is not a biological block definition.
 
 ```bash
-hal-multisynteny run-tree \
+tree-synteny run-tree \
   --tree examples/pilot_tree/pilot.nwk \
   --node-map examples/pilot_tree/node-map.tsv \
   --leaf-blocks examples/pilot_tree/leaf-blocks \

@@ -8,17 +8,17 @@ from types import SimpleNamespace
 import pytest
 from test_tree_runner import write_pilot_inputs
 
-from hal_multisynteny.cli import main
-from hal_multisynteny.downward import (
+from tree_synteny.cli import main
+from tree_synteny.downward import (
     _clip_runs,
     _project,
     downward_identity,
     refine_blocks,
     refine_tree,
 )
-from hal_multisynteny.io import read_leaf_occurrences, read_node_blocks, write_edge_mapping_runs
-from hal_multisynteny.models import EdgeMappingRun, NodeBlock
-from hal_multisynteny.runner import CheckpointError, RunTreeConfig, run_tree
+from tree_synteny.io import read_leaf_occurrences, read_node_blocks, write_edge_mapping_runs
+from tree_synteny.models import EdgeMappingRun, NodeBlock
+from tree_synteny.runner import CheckpointError, RunTreeConfig, run_tree
 
 
 def block(name="b", node="child", chrom="q", start=0, end=100):
@@ -129,10 +129,10 @@ def test_unresolved_alternatives_keep_all_hypotheses_and_flag_splits():
         run(parent_start=20, parent_end=120, status="ambiguous", copy_id="", hypothesis_id="h2"),
     )
     events, cuts, ambiguous = projection((block(),), runs, [("p", 40)])
-    assert cuts == {"b": {20, 40}}
+    assert not cuts
     assert len(events) == 2 and all(e["ambiguous"] for e in events)
     pieces, lineage = refine_blocks((block(),), cuts, ambiguous)
-    assert len(pieces) == 3 and all(b.mapping_status == "ambiguous" for b in pieces)
+    assert len(pieces) == 1 and pieces[0].mapping_status == "unique"
     clipped = _clip_runs(runs, pieces, lineage)
     assert {r.hypothesis_id for r in clipped} == {"h1", "h2"}
     assert all(r.copy_id == "" for r in clipped)
@@ -142,7 +142,7 @@ def test_unresolved_alternatives_keep_all_hypotheses_and_flag_splits():
 def test_multiple_inverse_projections_detect_ambiguity_without_prelabel():
     runs = (run(), run(parent_start=20, parent_end=120, source_anchor_id="other"))
     events, cuts, ambiguous = projection((block(),), runs, [("p", 40)])
-    assert cuts == {"b": {20, 40}}
+    assert not cuts
     assert all(e["ambiguous"] for e in events)
     assert ambiguous == {("b", 20), ("b", 40)}
 
@@ -336,16 +336,16 @@ def test_stale_upward_policy_rejected(tmp_path):
 
 def test_downward_identity_versions_are_explicit():
     assert downward_identity() == {
-        "schema_version": "1",
-        "policy_version": "1",
-        "upward_policy": "common-refinement-atoms-v1",
+        "schema_version": "2",
+        "policy_version": "2",
+        "upward_policy": "accepted-boundary-closure-v2",
     }
 
 
 @pytest.mark.parametrize("case", ["reverse", "copies", "ambiguous", "gap", "cross_chromosome"])
 def test_checkpoint_pipeline_projection_cases(tmp_path, case):
     """Run both traversals from leaf seeds through stored edge runs and final files."""
-    from hal_multisynteny.audit import _write_tsv
+    from tree_synteny.audit import _write_tsv
 
     tree = tmp_path / "tree.nwk"
     tree.write_text("(child,sibling)parent;\n")
@@ -462,12 +462,12 @@ def test_checkpoint_pipeline_projection_cases(tmp_path, case):
         leaves = read_leaf_occurrences(output / "downward/nodes/child/leaf_occurrences.tsv")
         assert {row.copy_id for row in leaves} == {"known-0", "known-1"}
     elif case == "ambiguous":
-        assert {20, 40} <= boundaries
-        assert any(b.mapping_status == "ambiguous" for b in refined)
+        assert boundaries == {0, 100}
+        assert all(b.mapping_status == "unique" for b in refined)
         assert {e["mapping_run"]["hypothesis_id"] for e in events if e["mapping_run"]} == {
-            "h1",
-            "h2",
+            "child->parent:h1", "child->parent:h2",
         }
+        assert all(e["outcome"] == "unresolved" for e in events if e["mapping_run"])
     elif case == "gap":
         assert 50 not in boundaries
         assert any(e["parent_coordinate"] == 50 and e["child_coordinate"] is None for e in events)

@@ -1,6 +1,12 @@
 # Architecture
 
-Version 0.3.1 is the first HAL-backed bottom-up prototype with a focused
+## Current architecture
+
+The default command-line policy groups exact components by supplied block membership, projects existing blocks through the tree, and finalizes cuts across accepted mappings. See [reconciliation](RECONCILIATION.md) and [boundary refinement](DOWNWARD_REFINEMENT.md).
+
+## Prototype history and experimental backends
+
+Version 0.3.1 was the first HAL-backed bottom-up prototype with a focused
 correctness pass before real bird or fish pilots. It keeps the v0.2 single-node
 reconciler and adds a tree runner around it.
 
@@ -42,9 +48,8 @@ direct HAL parent. PSL chains become deterministic query-side NodeBlocks plus
 exact fragment-level edge runs, including duplicate alternatives and raw PSL
 provenance. Internal edges continue to use constrained `halLiftover` mapping
 of reconciled NodeBlocks. For `n` leaves there are `2n-2` child-to-parent edges
-and `2n-1` nodes. The tree runner now retains every atomic boundary as a
-common refinement (checkpoint schema 0.8.0); it does not invoke greedy merging.
-The standalone reconciliation API retains the legacy merge policy. Tree-wide postorder outputs are `node_statistics.tsv`,
+and `2n-1` nodes. The historical common-refinement policy retains every atomic boundary and
+is still available by request. Tree-wide postorder outputs are `node_statistics.tsv`,
 `node_classifications.tsv`, and `merge_rejection_summary.tsv`; internal
 checkpoints also contain `merge_decisions.tsv` and
 `close_unmerged_pairs.tsv`. halSynteny transitivity remains unproven.
@@ -188,7 +193,7 @@ are emitted only when the extraction supplies explicit block states; they are no
 invented for legacy BED6 or stored halSynteny runs. Other backends retain their
 existing logical-occurrence accounting.
 
-The checkpoint schema is now `0.8.0` (independently of package release version).
+The prototype checkpoint schema was `0.8.0` (independently of package release version).
 Resume identity contains backend, parser and edge-schema versions, HAL checksum,
 direct parent map, tool paths, executable checksums and help-derived versions,
 plus status-policy version 1. The audited parser remains version 2; the PSL edge
@@ -348,11 +353,9 @@ The scalability path uses indexed direct edges and optional stage profiling.
 Relationship/provenance accounting is incidence-based rather than a repeated
 atom scan; leaf propagation is indexed by child block/chromosome; leaf overlap
 validation and atomic decision provenance use monotone/dictionary lookups. The
-current downward representation still materializes descendant leaf occurrences
-at every internal node, which is the dominant memory cost at 10-Mb scale.
-VGP-scale execution should replace that duplication with compact ancestry links
-and deferred leaf-coordinate composition, while preserving exact component
-provenance and overlap-aware partition boundaries.
+historical explicit representation materializes descendant leaf occurrences
+at every internal node. Compact checkpoints instead store immediate ancestry links
+and compose descendant coordinates on demand. Whole-genome scaling remains to be evaluated.
 
 ### Execution, checkpoints, and statistics
 
@@ -407,11 +410,7 @@ Palaeognathae reconstruction.
 
 ## Downward common refinement
 
-The optional root-to-leaf pass is described in [DOWNWARD_REFINEMENT.md](DOWNWARD_REFINEMENT.md).
-It inverse-projects boundaries only through stored length-preserving runs, keeps
-all ambiguous alternatives and provenance, and atomically writes an independent
-`downward/` package. Upward common refinement is always active in the tree runner;
-turning the optional downward pass on or off does not change upward inputs.
+The current [boundary refinement](DOWNWARD_REFINEMENT.md) closes cuts in both directions over accepted direct-edge components. It retains hypotheses separately and atomically writes an independent `downward/` package.
 
 ## Native-segment chaining (experimental)
 

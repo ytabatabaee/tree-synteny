@@ -1,5 +1,5 @@
-from hal_multisynteny.builder import BuildConfig, build_blocks
-from hal_multisynteny.models import AlignmentRun
+from tree_synteny.builder import BuildConfig, build_blocks
+from tree_synteny.models import AlignmentRun
 
 
 def run(anchor, species, start, end, anc_start, anc_end, strand="+", **kwargs):

@@ -9,9 +9,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hal_multisynteny.audit import _read_blocks, _write_tsv
-from hal_multisynteny.source_diagnostic import summarize_source_rows, write_source_diagnostic
-from hal_multisynteny.utils import sha256_file
+from tree_synteny.audit import _read_blocks, _write_tsv
+from tree_synteny.source_diagnostic import summarize_source_rows, write_source_diagnostic
+from tree_synteny.utils import sha256_file
 
 EDGES = (
     ("GCF_028389875.1", "PalaeognathaeAnc2", "extant leaf edge"),

@@ -2,13 +2,13 @@ from pathlib import Path
 
 import pytest
 
-from hal_multisynteny.extract import (
+from tree_synteny.extract import (
     ExtractionError,
     HalSyntenyLeafInitializer,
     build_halsynteny_command,
     parse_halsynteny_psl,
 )
-from hal_multisynteny.reconcile import reconcile_node
+from tree_synteny.reconcile import reconcile_node
 
 
 def psl(*, strand="+", sizes="100,100,", qstarts="0,110,", tstarts="100,220,", count=2,

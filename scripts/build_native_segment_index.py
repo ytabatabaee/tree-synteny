@@ -6,7 +6,7 @@ import argparse
 import json
 import shutil
 
-from hal_multisynteny.native_index import build_index
+from tree_synteny.native_index import build_index
 
 
 def main() -> int:

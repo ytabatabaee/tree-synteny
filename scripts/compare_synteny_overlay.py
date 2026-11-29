@@ -13,13 +13,13 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-from hal_multisynteny.io import write_edge_mapping_runs, write_node_statistics
-from hal_multisynteny.models import NodeBlock
-from hal_multisynteny.psl_extract import HalPslConservativeExtractor
-from hal_multisynteny.reconcile import ReconcileConfig, reconcile_node
-from hal_multisynteny.source_diagnostic import _union
-from hal_multisynteny.synteny_overlay import HalSyntenyEdgeExtractor
-from hal_multisynteny.utils import sha256_file
+from tree_synteny.io import write_edge_mapping_runs, write_node_statistics
+from tree_synteny.models import NodeBlock
+from tree_synteny.psl_extract import HalPslConservativeExtractor
+from tree_synteny.reconcile import ReconcileConfig, reconcile_node
+from tree_synteny.source_diagnostic import _union
+from tree_synteny.synteny_overlay import HalSyntenyEdgeExtractor
+from tree_synteny.utils import sha256_file
 
 
 def summarize(result, blocks):

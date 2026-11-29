@@ -10,6 +10,7 @@ from hashlib import sha256
 from itertools import pairwise
 
 from .models import ParentMappedRun
+from .utils import accepted_mapping, unresolved_mapping
 
 CLASSIFICATIONS = (
     "shared_consistent",
@@ -46,6 +47,7 @@ class ReconcileConfig:
     max_child_gap: int = 0
     gap_tolerant: bool = False
     anchor_chaining: bool = False
+    block_aware: bool = False
 
     def __post_init__(self) -> None:
         if self.min_block_length < 1:
@@ -176,6 +178,7 @@ class ReconcileResult:
     warnings: tuple[str, ...]
     merge_decisions: tuple[MergeDecision, ...] = ()
     statistics: dict[str, object] | None = None
+    final_blocks: tuple[ParentBlock, ...] = ()
 
 
 @dataclass(slots=True)
@@ -188,6 +191,7 @@ class _Atom:
     classification: str
     retained: bool
     block_id: str = ""
+    topology: frozenset = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,6 +429,38 @@ def _classify(
     return conflict_types[0] if conflict_types else "shared_consistent"
 
 
+def _track_spans(records, config, order_conflicts):
+    """Spans carry membership across permitted gaps without supplying bases."""
+    tracks = defaultdict(list)
+    for run in records:
+        identity = (run.child_node, run.child_block_id, run.child_occurrence_id, run.copy_id)
+        key = (*identity, run.chrom, run.strand, run.parent_chrom, run.status)
+        tracks[key].append(run)
+    spans = []
+    for track, runs in tracks.items():
+        ordered = sorted(runs, key=_record_sort_key)
+        group_start = None
+        previous = None
+        for run in ordered:
+            if previous is not None:
+                parent_gap = run.parent_start - previous.parent_end
+                child_gap = (run.start - previous.end if run.strand == "+"
+                             else previous.start - run.end)
+                contiguous = (accepted_mapping(previous) and accepted_mapping(run)
+                              and track[:4] not in order_conflicts
+                              and 0 <= parent_gap <= config.max_merge_gap
+                              and 0 <= child_gap <= config.max_child_gap)
+                if not contiguous:
+                    spans.append((group_start, previous.parent_end, track))
+                    group_start = None
+            if group_start is None:
+                group_start = run.parent_start
+            previous = run
+        if previous is not None:
+            spans.append((group_start, previous.parent_end, track))
+    return spans
+
+
 def _sweep_chromosome(
     chrom: str,
     left: list[ParentMappedRun],
@@ -434,6 +470,12 @@ def _sweep_chromosome(
 ) -> list[_Atom]:
     records = [("left", record) for record in left] + [("right", record) for record in right]
     boundaries = sorted({point for _, record in records for point in (record.parent_start, record.parent_end)})
+    span_starts, span_ends = defaultdict(list), defaultdict(list)
+    if config.block_aware:
+        for start, end, track in _track_spans([run for _, run in records], config, order_conflicts):
+            span_starts[start].append((start, end, track))
+            span_ends[end].append((start, end, track))
+    topology = set()
     starts: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
     ends: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
     for side, record in records:
@@ -445,6 +487,8 @@ def _sweep_chromosome(
     }
     atoms: list[_Atom] = []
     for start, end in pairwise(boundaries):
+        topology.difference_update(span_ends[start])
+        topology.update(span_starts[start])
         for side, record in ends[start]:
             active[side].pop(record.record_id, None)
         for side, record in starts[start]:
@@ -462,7 +506,8 @@ def _sweep_chromosome(
                 left_active,
                 right_active,
                 classification,
-                end - start >= config.min_block_length,
+                config.block_aware or end - start >= config.min_block_length,
+                topology=frozenset(topology),
             )
         )
     return atoms
@@ -612,6 +657,19 @@ def merge_decision(
     if (not same_membership and not config.anchor_chaining and
             min(previous.end - previous.start, current.end - current.start) > config.boundary_tolerance):
         reasons.append("boundary_atom_exceeds_tolerance")
+    if config.block_aware:
+        stable = previous.topology == current.topology
+        # Topology already encodes bounded, collinear tracks and supplied block membership.
+        reasons = [reason for reason in reasons if reason not in {
+            "different_classification", "boundary_atom_exceeds_tolerance",
+        }]
+        if not stable:
+            reasons.append("block_topology_change")
+        return MergeDecision(
+            parent_node, previous.chrom, previous.start, previous.end, current.start, current.end,
+            not reasons, "collinear_block_membership" if not reasons else "", tuple(reasons), gap,
+            _child_gap_text(previous, current, "left"), _child_gap_text(previous, current, "right"),
+        )
     previous_records = previous.left + previous.right
     current_records = current.left + current.right
     if any(record.status == "ambiguous" for record in previous_records + current_records):
@@ -654,10 +712,6 @@ def _child_gap_text(previous: _Atom, current: _Atom, side: str) -> str:
             if first.chrom == second.chrom and first.strand == second.strand:
                 values.append(str(second.start - first.end if first.strand == "+" else first.start - second.end))
     return ",".join(sorted(set(values)))
-
-
-def _can_merge(previous: _Atom, current: _Atom, config: ReconcileConfig) -> bool:
-    return merge_decision(previous, current, config).can_merge
 
 
 def _mapping_quality(records: Iterable[ParentMappedRun]) -> str:
@@ -723,8 +777,8 @@ def _project_occurrences(
 ) -> list[ReconciledOccurrence]:
     grouped: dict[tuple[object, ...], list[_ProjectedPiece]] = defaultdict(list)
     for record in records:
-        if record.hypothesis_id and (record.status == "ambiguous" or
-                (record.synteny_chain_id and record.raw_mapping_outcome == "ambiguous")):
+        if unresolved_mapping(record) or (record.hypothesis_id and (
+                record.synteny_chain_id and record.raw_mapping_outcome == "ambiguous")):
             # PSL hypotheses provide spatial barriers, never biological tracks.
             # Exact components and record identity remain in edge evidence.
             continue
@@ -851,7 +905,7 @@ def reconcile_node(
     profile: dict[str, float] | None = None,
 ) -> ReconcileResult:
     """Reconcile two child systems already mapped into one common parent."""
-    config = config or ReconcileConfig()
+    config = config or ReconcileConfig(block_aware=True)
     all_runs = left_runs + right_runs
     left_run_set = set(left_runs)
     if any(run.parent_node != parent_node for run in all_runs):
@@ -978,7 +1032,9 @@ def reconcile_node(
                 group[0].chrom,
                 group[0].start,
                 group[-1].end,
-                group[0].classification,
+                (_classify(tuple(r for r in records if r in left_run_set),
+                           tuple(r for r in records if r not in left_run_set), order_conflicts, config)
+                 if config.block_aware and len(group) > 1 else group[0].classification),
                 _ids((record for atom in group for record in atom.left), "child_block_id"),
                 _ids((record for atom in group for record in atom.right), "child_block_id"),
                 len({occurrence.species for occurrence in block_occurrences}),
@@ -1115,6 +1171,7 @@ def reconcile_node(
         warnings,
         tuple(decisions),
         statistics,
+        tuple(block for block in blocks if block.parent_end - block.parent_start >= config.min_block_length),
     )
 
 

@@ -347,6 +347,15 @@ def read_leaf_occurrences(path: str | Path) -> list[LeafOccurrence]:
     return records
 
 
+def read_reconciled_occurrences(path: str | Path) -> list[ReconciledOccurrence]:
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        return [
+            ReconciledOccurrence(**{key: int(value) if key in {"start", "end", "anc_start", "anc_end"}
+                                    else value for key, value in row.items()})
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
+
+
 def read_edge_mapping_runs(path: str | Path) -> list[EdgeMappingRun]:
     records: list[EdgeMappingRun] = []
     with Path(path).open(newline="", encoding="utf-8") as handle:

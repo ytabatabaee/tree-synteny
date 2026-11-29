@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from hal_multisynteny.runner import RunTreeConfig, run_tree
+from tree_synteny.runner import RunTreeConfig, run_tree
 
 
 @pytest.mark.hal

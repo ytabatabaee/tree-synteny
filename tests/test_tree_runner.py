@@ -8,25 +8,25 @@ from types import SimpleNamespace
 
 import pytest
 
-from hal_multisynteny.audit import AuditBlock, _classify_liftover_output, audit_liftover
-from hal_multisynteny.cli import main
-from hal_multisynteny.extract import (
+from tree_synteny.audit import AuditBlock, _classify_liftover_output, audit_liftover
+from tree_synteny.cli import main
+from tree_synteny.extract import (
     EdgeExtractionResult,
     ExtractionError,
     FakeEdgeExtractor,
     HalEdgeExtractor,
 )
-from hal_multisynteny.hal import HalPreflightError, inspect_hal
-from hal_multisynteny.io import EDGE_MAPPING_FIELDS, read_leaf_occurrences
-from hal_multisynteny.models import (
+from tree_synteny.hal import HalPreflightError, inspect_hal
+from tree_synteny.io import EDGE_MAPPING_FIELDS, read_leaf_occurrences
+from tree_synteny.models import (
     EdgeMappingRun,
     LeafOccurrence,
     NodeBlock,
     NodeBlockOccurrence,
     UnmappedEdgeEvidence,
 )
-from hal_multisynteny.reconcile import ReconciledOccurrence
-from hal_multisynteny.runner import (
+from tree_synteny.reconcile import ReconciledOccurrence
+from tree_synteny.runner import (
     CheckpointError,
     NodePackage,
     RunTreeConfig,
@@ -36,8 +36,8 @@ from hal_multisynteny.runner import (
     load_package,
     run_tree,
 )
-from hal_multisynteny.tree import TreeError, build_traversal_plan
-from hal_multisynteny.utils import compose_strands, sha256_file
+from tree_synteny.tree import TreeError, build_traversal_plan
+from tree_synteny.utils import compose_strands, sha256_file
 
 
 def write_pilot_inputs(base: Path) -> tuple[Path, Path, Path, Path]:
@@ -197,7 +197,7 @@ def test_four_leaf_fake_tree_end_to_end_resume_force_and_dry_run(tmp_path):
     assert {row.leaf for row in leaf_occurrences} == {"A", "B", "C", "D"}
     assert all(row.node == "root" and row.node_start == 0 and row.node_end == 100 for row in leaf_occurrences)
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == "0.8.0"
+    assert manifest["schema_version"] == "0.9.0"
     first_bytes = {path.name: path.read_bytes() for path in sorted(root.iterdir()) if path.is_file()}
 
     run_tree(
@@ -728,8 +728,10 @@ def test_hal_bed_parser_classifies_alternatives_and_unmapped_without_fabrication
         tmp_path,
         ["chrP\t10\t110\tB1\t0\t+", "chrQ\t20\t120\tB1\t0\t-"],
     )
-    assert [run.status for run in runs] == ["duplicated", "duplicated"]
-    assert [run.copy_id for run in runs] == ["1", "2"]
+    assert [run.status for run in runs] == ["ambiguous", "ambiguous"]
+    assert [run.copy_id for run in runs] == ["", ""]
+    assert len({run.child_occurrence_id for run in runs}) == 1
+    assert len({run.hypothesis_id for run in runs}) == 2
     assert {run.strand for run in runs} == {"+", "-"}
     assert not unmapped
 

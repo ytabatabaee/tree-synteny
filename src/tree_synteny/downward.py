@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
-from dataclasses import asdict, replace
+from collections import defaultdict, deque
+from dataclasses import asdict, dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 from statistics import mean, median
@@ -18,17 +18,17 @@ from .io import (
     write_node_occurrences,
     write_node_statistics,
 )
-from .utils import sha256_file
+from .utils import accepted_mapping, project_interval, sha256_file
 
-DOWNWARD_SCHEMA_VERSION = "1"
-DOWNWARD_POLICY_VERSION = "1"
+DOWNWARD_SCHEMA_VERSION = "2"
+DOWNWARD_POLICY_VERSION = "2"
 
 
 def downward_identity():
     return {
         "schema_version": DOWNWARD_SCHEMA_VERSION,
         "policy_version": DOWNWARD_POLICY_VERSION,
-        "upward_policy": "common-refinement-atoms-v1",
+        "upward_policy": "accepted-boundary-closure-v2",
     }
 
 
@@ -167,39 +167,6 @@ def _clip_runs(runs, pieces, lineage):
     return tuple(result)
 
 
-def _boundaries(package, pieces, incoming):
-    """Retain the original origin through all subsequent inverse projections."""
-    result = defaultdict(dict)
-    for block in package.blocks:
-        for point in (block.start, block.end):
-            origin = {
-                "origin_node": package.node_id,
-                "origin_block": block.block_id,
-                "origin_chrom": block.chrom,
-                "origin_coordinate": point,
-                "ambiguous": False,
-            }
-            result[(block.chrom, point)][_key(origin)] = origin
-    for event in incoming:
-        if event["child_coordinate"] is None:
-            continue
-        key = (event["child_chrom"], event["child_coordinate"])
-        origin = {
-            field: event[field]
-            for field in (
-                "origin_node",
-                "origin_block",
-                "origin_chrom",
-                "origin_coordinate",
-                "ambiguous",
-            )
-        }
-        result[key][_key(origin)] = origin
-    # Only retained interval endpoints can propagate; no coordinates across gaps.
-    retained = {(b.chrom, point) for b in pieces for point in (b.start, b.end)}
-    return {key: list(values.values()) for key, values in sorted(result.items()) if key in retained}
-
-
 def _project(parent, child, runs, boundaries):
     blocks = {block.block_id: block for block in child.blocks}
     chrom_points = defaultdict(list)
@@ -259,10 +226,9 @@ def _project(parent, child, runs, boundaries):
             uncertain = (
                 block.mapping_status == "ambiguous"
                 or block.classification in {"ambiguous", "complex"}
-                or run.status == "ambiguous"
+                or not accepted_mapping(run)
                 or run.inherited_barrier_status == "ambiguous"
                 or run.current_edge_barrier_status == "ambiguous"
-                or bool(run.hypothesis_id and run.status == "duplicated")
                 or len(alternatives[(run.child_block_id, run.child_occurrence_id, run.copy_id)]) > 1
             )
             for origin in origins:
@@ -280,15 +246,15 @@ def _project(parent, child, runs, boundaries):
                         "child_coordinate": coordinate,
                         "orientation": run.strand,
                         "mapping_run": asdict(run),
-                        "outcome": "already_present"
-                        if coordinate in (block.start, block.end)
-                        else "projected",
+                        "outcome": ("unresolved" if ambiguous else "already_present"
+                                    if coordinate in (block.start, block.end) else "projected"),
                     }
                 )
                 if ambiguous:
                     ambiguous_cuts.add((block.block_id, coordinate))
-            if block.start < coordinate < block.end:
-                cuts[block.block_id].add(coordinate)
+            if not uncertain and any(not origin["ambiguous"] for origin in origins):
+                if block.start < coordinate < block.end:
+                    cuts[block.block_id].add(coordinate)
     # Duplicate runs/origins are retained in stored provenance but not duplicated events.
     return (
         [json.loads(key) for key in sorted({_key(event) for event in events})],
@@ -363,6 +329,68 @@ def _statistics(package, pieces, cuts, events):
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _BoundaryInterval:
+    start: int
+    end: int
+    block_id: str
+    payload: object
+
+
+def close_boundary_partitions(packages, edges, *, with_origins=False):
+    """Propagate cuts in both directions until every accepted image is present."""
+    from .extract import _IntervalIndex
+
+    blocks, links, points = defaultdict(list), defaultdict(list), defaultdict(set)
+    origins = defaultdict(set)
+    for node, package in packages.items():
+        for block in package.blocks:
+            key = node, block.chrom
+            blocks[key].append(_BoundaryInterval(block.start, block.end + 1, block.block_id, block))
+            for point in (block.start, block.end):
+                points[key].add(point)
+                origins[key, point].add((node, block.block_id, block.chrom, point))
+    for (_parent, _child), runs in edges.items():
+        for run in runs:
+            if not accepted_mapping(run):
+                continue
+            for side in ("child", "parent"):
+                key = getattr(run, side + "_node"), getattr(run, side + "_chrom")
+                links[key].append(_BoundaryInterval(
+                    getattr(run, side + "_start"), getattr(run, side + "_end") + 1,
+                    run.source_anchor_id, (run, side)
+                ))
+    block_idx = {key: _IntervalIndex(rows) for key, rows in blocks.items()}
+    link_idx = {key: _IntervalIndex(rows) for key, rows in links.items()}
+    pending = deque((key, point, origin) for (key, point), seed_origins in sorted(origins.items())
+                    for origin in sorted(seed_origins))
+    while pending:
+        key, point, origin = pending.popleft()
+        index = link_idx.get(key)
+        if index is None:
+            continue
+        for item in index.query(point, point + 1):
+            run, side = item.payload
+            other = "parent" if side == "child" else "child"
+            target = getattr(run, other + "_node"), getattr(run, other + "_chrom")
+            if target not in block_idx:
+                continue
+            image, _ = project_interval(point, point, item.start, item.end - 1,
+                                        getattr(run, other + "_start"), run.strand)
+            if origin not in origins[target, image] and block_idx[target].query(image, image + 1):
+                points[target].add(image)
+                origins[target, image].add(origin)
+                pending.append((target, image, origin))
+
+    cuts = {node: defaultdict(set) for node in packages}
+    for (node, chrom), positions in sorted(points.items()):
+        for point in sorted(positions):
+            for item in block_idx[node, chrom].query(point, point + 1):
+                if item.start < point < item.end - 1:
+                    cuts[node][item.block_id].add(point)
+    return (cuts, origins) if with_origins else cuts
+
+
 def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
     """Read upward checkpoints; atomically write an independent downward tree.
 
@@ -390,7 +418,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
         identity = package.manifest.get("run_identity", {})
         if identity.get("downward") != downward_identity():
             raise CheckpointError(
-                "stale upward policy: downward refinement requires common-refinement-atoms-v1"
+                "stale upward policy: downward refinement requires accepted-boundary-closure-v2"
             )
         if (
             identity.get("tree_sha256") != plan.tree_sha256
@@ -426,60 +454,57 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
             raise CheckpointError("stale downward checkpoint identity")
         _validate_output_checksums(final, manifest)
         return json.loads((final / "statistics.json").read_text())
-    steps = {step.node_id: step for step in plan.steps}
-    node_rows, writers = [], {}
+    from .block_inputs import normalize_edge_runs
+    from .families import family_writers
 
-    def visit(node, incoming=(), cuts=None, ambiguous_cuts=()):
+    edges = {
+        (step.node_id, child): normalize_edge_runs(read_edge_mapping_runs(
+            packages[step.node_id].path / f"{side}_edge_runs.tsv"))
+        for step in plan.steps
+        for side, child in (("left", step.left_child), ("right", step.right_child))
+    }
+    cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True)
+    refinements = {node: refine_blocks(package.blocks, cuts[node])
+                   for node, package in packages.items()}
+    events_by_child = {}
+    for (parent, child), runs in edges.items():
+        package, pieces = packages[parent], refinements[parent][0]
+        # Include cuts induced through another image or another edge in the event audit.
+        origins = {(b.chrom, point): [
+            {"origin_node": node, "origin_block": block, "origin_chrom": chrom,
+             "origin_coordinate": coordinate, "ambiguous": False}
+            for node, block, chrom, coordinate in sorted(cut_origins[(parent, b.chrom), point])
+        ] for b in pieces for point in (b.start, b.end)}
+        events_by_child[child], _, _ = _project(package, packages[child], runs, origins)
+
+    node_rows, writers = [], {}
+    node_order = [plan.root.node_id]
+    by_parent = {step.node_id: (step.left_child, step.right_child) for step in plan.steps}
+    for node in node_order:
+        node_order.extend(by_parent.get(node, ()))
         package = packages[node]
-        # Original blocks must be a partition, not overlapping hypotheses.
-        ordered = sorted(package.blocks, key=lambda b: (b.chrom, b.start, b.end))
-        if any(a.chrom == b.chrom and a.end > b.start for a, b in pairwise(ordered)):
-            raise ValueError(
-                "downward original blocks overlap; store hypotheses as occurrences/runs"
-            )
-        cuts = cuts or {}
-        pieces, lineage = refine_blocks(package.blocks, cuts, ambiguous_cuts)
+        pieces, lineage = refinements[node]
+        incoming = events_by_child.get(node, [])
         node_occurrences, leaf_occurrences = _split_occurrences(package, pieces, lineage)
-        stats = _statistics(package, pieces, cuts, incoming)
+        stats = _statistics(package, pieces, cuts[node], incoming)
         if not stats["interval_count_conserved"] or not stats["covered_length_conserved"]:
             raise ValueError("downward conservation failed")
         node_rows.append(stats)
         prefix = f"nodes/{node}/"
-        writers[prefix + "blocks.tsv"] = lambda p: write_node_blocks(p, pieces)
-        writers[prefix + "node_occurrences.tsv"] = lambda p: write_node_occurrences(
-            p, node_occurrences
-        )
-        writers[prefix + "leaf_occurrences.tsv"] = lambda p: write_leaf_occurrences(
-            p, leaf_occurrences
-        )
-        for name, value in (
-            ("lineage.json", lineage),
-            ("breakpoints.json", incoming),
-            ("statistics.json", stats),
-        ):
+        writers[prefix + "blocks.tsv"] = lambda p, rows=pieces: write_node_blocks(p, rows)
+        writers[prefix + "node_occurrences.tsv"] = lambda p, rows=node_occurrences: write_node_occurrences(p, rows)
+        writers[prefix + "leaf_occurrences.tsv"] = lambda p, rows=leaf_occurrences: write_leaf_occurrences(p, rows)
+        for name, value in (("lineage.json", lineage), ("breakpoints.json", incoming), ("statistics.json", stats)):
             writers[prefix + name] = lambda p, value=value: p.write_text(
                 json.dumps(value, sort_keys=True, indent=2) + "\n"
             )
-        if node not in steps:
-            return
-        boundaries = _boundaries(package, pieces, incoming)
-        step = steps[node]
-        for side, child_node in (("left", step.left_child), ("right", step.right_child)):
-            path = package.path / f"{side}_edge_runs.tsv"
-            runs = tuple(read_edge_mapping_runs(path))
-            events, child_cuts, ambiguous = _project(
-                package, packages[child_node], runs, boundaries
-            )
-            child_pieces, child_lineage = refine_blocks(
-                packages[child_node].blocks, child_cuts, ambiguous
-            )
-            clipped = _clip_runs(runs, child_pieces, child_lineage)
-            writers[f"nodes/{child_node}/parent_edge_runs.tsv"] = lambda p, rows=clipped: (
-                write_edge_mapping_runs(p, rows)
-            )
-            visit(child_node, events, child_cuts, ambiguous)
+        for child in by_parent.get(node, ()):
+            child_pieces, child_lineage = refinements[child]
+            clipped = _clip_runs(edges[node, child], child_pieces, child_lineage)
+            writers[f"nodes/{child}/parent_edge_runs.tsv"] = lambda p, rows=clipped: write_edge_mapping_runs(p, rows)
+    minimum = packages[plan.root.node_id].manifest.get("parameters", {}).get("min_block_length", 1)
+    writers.update(family_writers(packages, refinements, edges, node_order, minimum))
 
-    visit(plan.root.node_id)
     writers["statistics.json"] = lambda p: p.write_text(
         json.dumps(node_rows, sort_keys=True, indent=2) + "\n"
     )

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from hal_multisynteny.visualize import (
+from tree_synteny.visualize import (
     joined_details,
     load_run,
     region_summary,
@@ -77,7 +77,7 @@ def test_lineage_split_count_uses_records_not_block_id(tmp_path):
         {"original_block_id": "b1", "block_id": "desc-a"},
         {"original_block_id": "b1", "block_id": "desc-b"},
     ]
-    from hal_multisynteny.visualize import _summary
+    from tree_synteny.visualize import _summary
     assert _summary(model)["split_blocks"] == 1
 
 

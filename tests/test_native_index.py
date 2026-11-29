@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from hal_multisynteny.extract import ExtractionError, NativeSegmentExtractor
-from hal_multisynteny.models import NodeBlock
-from hal_multisynteny.native_index import build_index, index_path, query_index, validate_index
+from tree_synteny.extract import ExtractionError, NativeSegmentExtractor
+from tree_synteny.models import NodeBlock
+from tree_synteny.native_index import build_index, index_path, query_index, validate_index
 
 
 def _tool(tmp_path, rows, exit_code=0):

@@ -17,7 +17,7 @@ done
 rm -rf "${out_dir}"
 mkdir -p "${out_dir}/audit"
 
-hal-multisynteny hal-info \
+tree-synteny hal-info \
   --hal "${hal}" \
   --metadata-level basic \
   --output "${out_dir}/hal-info.json"
@@ -30,7 +30,7 @@ manifest = json.loads(Path(sys.argv[1]).read_text())
 for edge in manifest["audit_edges"]:
     print("\t".join([edge["child"], edge["parent"], edge["label"], edge["blocks"]]))
 PY
-  hal-multisynteny audit-liftover \
+  tree-synteny audit-liftover \
     --hal "${hal}" \
     --child-genome "${child}" \
     --parent-genome "${parent}" \
@@ -38,7 +38,7 @@ PY
     --output-prefix "${out_dir}/audit/${label}"
 done
 
-hal-multisynteny run-tree \
+tree-synteny run-tree \
   --hal "${hal}" \
   --tree "${fixture_dir}/tree.nwk" \
   --node-map "${fixture_dir}/node-map.tsv" \
@@ -52,30 +52,30 @@ python "${repo_dir}/scripts/validate_tiny_hal_outputs.py" \
   --output-dir "${out_dir}"
 
 workflow_dir="${out_dir}/audit-workflow"
-hal-multisynteny plan-audit \
+tree-synteny plan-audit \
   --config "${fixture_dir}/audit-config.json" \
   --output "${workflow_dir}/audit-plan.json"
-hal-multisynteny sample-intervals \
+tree-synteny sample-intervals \
   --config "${fixture_dir}/audit-config.json" \
   --plan "${workflow_dir}/audit-plan.json" \
   --blocks "${fixture_dir}/audit_external_blocks.tsv" \
   --output-dir "${workflow_dir}/sampled-blocks"
-hal-multisynteny run-audit \
+tree-synteny run-audit \
   --config "${fixture_dir}/audit-config.json" \
   --plan "${workflow_dir}/audit-plan.json" \
   --sampled-blocks "${workflow_dir}/sampled-blocks" \
   --output-dir "${workflow_dir}/audit-results" \
   --resume
-hal-multisynteny run-audit \
+tree-synteny run-audit \
   --config "${fixture_dir}/audit-config.json" \
   --plan "${workflow_dir}/audit-plan.json" \
   --sampled-blocks "${workflow_dir}/sampled-blocks" \
   --output-dir "${workflow_dir}/audit-results" \
   --resume
-hal-multisynteny summarize-audit \
+tree-synteny summarize-audit \
   --audit-dir "${workflow_dir}/audit-results" \
   --output-prefix "${workflow_dir}/tiny-hal"
-hal-multisynteny assess-audit \
+tree-synteny assess-audit \
   --summary "${workflow_dir}/tiny-hal.summary.json" \
   --output "${workflow_dir}/tiny-hal.readiness.md"
 python - "${workflow_dir}/tiny-hal.summary.json" <<'PY'
@@ -88,7 +88,7 @@ for key, value in expected.items():
 print("workflow audit counts:", summary["category_counts"])
 PY
 
-hal-multisynteny run-tree \
+tree-synteny run-tree \
   --hal "${hal}" \
   --tree "${fixture_dir}/tree.nwk" \
   --node-map "${fixture_dir}/node-map.tsv" \
@@ -106,7 +106,7 @@ assert summary["reused_nodes"] == ["ancAB", "ancCD", "root"], summary
 print("resume reused:", ",".join(summary["reused_nodes"]))
 PY
 
-hal-multisynteny run-tree \
+tree-synteny run-tree \
   --hal "${hal}" \
   --tree "${fixture_dir}/tree.nwk" \
   --node-map "${fixture_dir}/node-map.tsv" \
@@ -126,7 +126,7 @@ assert summary["reused_nodes"] == ["ancCD"], summary
 print("force-node recomputed:", ",".join(summary["recomputed_nodes"]), "reused:", ",".join(summary["reused_nodes"]))
 PY
 
-hal-multisynteny run-tree \
+tree-synteny run-tree \
   --hal "${hal}" \
   --tree "${fixture_dir}/tree.nwk" \
   --node-map "${fixture_dir}/node-map.tsv" \

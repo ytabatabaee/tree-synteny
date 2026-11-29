@@ -2,7 +2,7 @@
 
 import argparse
 
-from hal_multisynteny.overlap_audit import audit_preserved_psl
+from tree_synteny.overlap_audit import audit_preserved_psl
 
 
 def main():

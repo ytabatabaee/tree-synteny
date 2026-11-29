@@ -3,8 +3,8 @@ import csv
 
 import pytest
 
-from hal_multisynteny.audit import AuditBlock
-from hal_multisynteny.source_diagnostic import (
+from tree_synteny.audit import AuditBlock
+from tree_synteny.source_diagnostic import (
     CLASSIFICATIONS,
     SourceDiagnosticError,
     classify_source_mapping,

@@ -2,15 +2,18 @@ import csv
 import json
 from pathlib import Path
 
-from hal_multisynteny.ancestry import get_descendant_occurrences
-from hal_multisynteny.io import (
+import pytest
+
+from tree_synteny.ancestry import get_descendant_occurrences
+from tree_synteny.io import (
     read_leaf_occurrences,
-    write_edge_mapping_runs,
+    write_reconciled_occurrences,
     write_leaf_occurrences,
     write_node_blocks,
 )
-from hal_multisynteny.models import EdgeMappingRun, LeafOccurrence, NodeBlock
-from hal_multisynteny.runner import RunTreeConfig, run_tree
+from tree_synteny.models import LeafOccurrence, NodeBlock
+from tree_synteny.reconcile import ReconciledOccurrence
+from tree_synteny.runner import CHECKPOINT_SCHEMA_VERSION, RunTreeConfig, run_tree
 
 
 def _package(root: Path, node: str, block: NodeBlock, occurrence: LeafOccurrence | None = None) -> None:
@@ -21,13 +24,13 @@ def _package(root: Path, node: str, block: NodeBlock, occurrence: LeafOccurrence
         write_leaf_occurrences(path / "leaf_occurrences.tsv", [occurrence])
     else:
         write_leaf_occurrences(path / "leaf_occurrences.tsv", [])
-    manifest = {"node_id": node}
+    manifest = {"node_id": node, "schema_version": CHECKPOINT_SCHEMA_VERSION}
     if occurrence is None:
         manifest["children"] = ["C", "D"]
     (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def test_compact_query_projects_strand_and_prunes_leaves(tmp_path):
+def test_compact_query_projects_strand_and_filters_leaves(tmp_path):
     root_block = NodeBlock("R1", "R", "chr1", 0, 100)
     _package(tmp_path, "R", root_block)
     c_block = NodeBlock("C1", "C", "chrC", 0, 100)
@@ -36,25 +39,31 @@ def test_compact_query_projects_strand_and_prunes_leaves(tmp_path):
                                                        "+", "1", "unique", "seed", "C", "chrC", 0, 100))
     _package(tmp_path, "D", d_block, LeafOccurrence("D1", "o2", "D", "chrD", 2000, 2100,
                                                        "+", "1", "unique", "seed", "D", "chrD", 0, 100))
-    write_edge_mapping_runs(tmp_path / "nodes" / "R" / "left_edge_runs.tsv", [
-        EdgeMappingRun("C", "C1", "o1", "chrC", 0, 100, "R", "chr1", 0, 100,
-                       "-", "1", "unique", "a")
-    ])
-    write_edge_mapping_runs(tmp_path / "nodes" / "R" / "right_edge_runs.tsv", [
-        EdgeMappingRun("D", "D1", "o2", "chrD", 0, 50, "R", "chr1", 0, 50,
-                       "+", "1", "unique", "b")
+    write_reconciled_occurrences(tmp_path / "nodes" / "R" / "ancestry_links.tsv", [
+        ReconciledOccurrence("R1", "R1.1", "C", "chrC", 0, 100, "-", "1", "unique",
+                             "R", "chr1", 0, 100, "full", "a", "left", "C", "C1", "o1"),
+        ReconciledOccurrence("R1", "R1.2", "D", "chrD", 0, 50, "+", "1", "unique",
+                             "R", "chr1", 0, 50, "partial", "b", "right", "D", "D1", "o2"),
     ])
 
-    records = get_descendant_occurrences(tmp_path, "R", "R1", leaves=["C"], interval=(10, 90))
+    records = get_descendant_occurrences(tmp_path, "R", "R1", leaves=["C"], interval=(10, 40))
+    assert len(records) == 1
+    assert records[0].pop("occurrence_id").startswith("occ-")
     assert records == [{
-        "leaf": "C", "chrom": "chrC", "start": 1010, "end": 1090, "strand": "-",
-        "copy_id": "1", "status": "unique", "source": "seed", "node": "C",
-        "node_chrom": "chrC", "node_start": 10, "node_end": 90, "block_id": "C1",
-        "occurrence_id": "o1",
+        "leaf": "C", "chrom": "chrC", "start": 1060, "end": 1090, "strand": "-",
+        "copy_id": "1", "status": "unique", "source": "seed", "node": "R",
+        "node_chrom": "chr1", "node_start": 10, "node_end": 40, "block_id": "R1",
     }]
 
 
-def test_compact_query_matches_legacy_leaf_materialization(tmp_path):
+def test_compact_query_rejects_checkpoint_without_a_schema(tmp_path):
+    _package(tmp_path, "R", NodeBlock("R1", "R", "chr1", 0, 100))
+    (tmp_path / "nodes/R/manifest.json").write_text(json.dumps({"node_id": "R", "children": ["C", "D"]}))
+    with pytest.raises(ValueError, match="incompatible ancestry checkpoint schema"):
+        get_descendant_occurrences(tmp_path, "R", "R1")
+
+
+def test_compact_query_matches_explicit_leaf_materialization(tmp_path):
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     tree = inputs / "tree.nwk"
@@ -68,7 +77,7 @@ def test_compact_query_matches_legacy_leaf_materialization(tmp_path):
     for leaf in ("A", "B"):
         leaves_rows.append(f"{leaf}\t{leaf}_seed_1\tchr1\t0\t100\t+\t1\tunique\ttest")
     (leaves / "leaf_blocks.tsv").write_text("\n".join(leaves_rows) + "\n", encoding="utf-8")
-    from hal_multisynteny.io import EDGE_MAPPING_FIELDS
+    from tree_synteny.io import EDGE_MAPPING_FIELDS
     with mappings.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=EDGE_MAPPING_FIELDS, delimiter="\t", lineterminator="\n")
         writer.writeheader()

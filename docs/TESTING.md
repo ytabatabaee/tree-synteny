@@ -11,7 +11,7 @@ python -m build
 
 Optional real-HAL checks require `maf2hal`, `halStats`, and `halLiftover` from
 the Comparative Genomics Toolkit HAL tools. GitHub Actions installs the pinned
-Bioconda package `hal=2.3.0` in the dedicated `hal-integration` job. If that
+Bioconda package `cactus=3.3.0` in the dedicated `hal-integration` job. If that
 package becomes unavailable or incompatible, CI should fail rather than silently
 marking HAL coverage successful.
 
@@ -79,8 +79,8 @@ The generated HAL file and smoke outputs are intentionally ignored by source
 control. Commit the source MAFs, manifests, tests, and scripts, not generated HAL
 or output directories.
 
-Compact-mode tests cover reverse-strand projection, selected-leaf pruning,
-unsupported-gap preservation, and equivalence with legacy explicit leaf
+Compact-mode tests cover reverse-strand projection, selected-leaf filtering,
+unsupported-gap preservation, and equivalence with explicit leaf
 occurrences. Real compact benchmarks use the same native indexed HAL inputs as
 the legacy runs and are recorded under `experiments/compact-ancestry-10mb/`.
 

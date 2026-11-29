@@ -11,7 +11,6 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__
@@ -81,14 +80,6 @@ FAILURE_FIELDS = ["audit_id", "edge_id", "batch_id", "status", "error", "path"]
 
 class AuditWorkflowError(RuntimeError):
     """Raised for invalid audit configuration, stale outputs, or failed batches."""
-
-
-@dataclass(frozen=True, slots=True)
-class AuditEdge:
-    edge_id: str
-    logical_child: str
-    child_hal_genome: str
-    parent_hal_genome: str
 
 
 def read_config(path: str | Path) -> dict[str, object]:

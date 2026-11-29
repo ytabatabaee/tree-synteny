@@ -1,5 +1,5 @@
-from hal_multisynteny.models import ParentMappedRun
-from hal_multisynteny.reconcile import ReconcileConfig, reconcile_node
+from tree_synteny.models import ParentMappedRun
+from tree_synteny.reconcile import ReconcileConfig, reconcile_node
 
 
 def _run(side: str, index: int, *, strand: str = "+", child_start: int | None = None,

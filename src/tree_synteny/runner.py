@@ -11,7 +11,7 @@ import subprocess
 import time
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from . import __version__
@@ -55,14 +55,14 @@ from .models import (
 )
 from .reconcile import ReconcileConfig, ReconciledOccurrence, reconcile_node
 from .tree import TraversalPlan, build_traversal_plan
-from .utils import compose_strands, sha256_file
+from .utils import sha256_file
 
 
 class CheckpointError(RuntimeError):
     """Raised for stale, incomplete, or invalid checkpoint packages."""
 
 
-CHECKPOINT_SCHEMA_VERSION = "0.8.0"
+CHECKPOINT_SCHEMA_VERSION = "0.9.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +92,7 @@ class RunTreeConfig:
     hal_synteny_max_anchor_distance: int = 1000
     close_unmerged_threshold: int = 1000
     fake_mappings: str | None = None
+    saved_edges: str | None = None
     hal: str | None = None
     downward_refinement: bool = False
     reconciliation_policy: str = "common-refinement"
@@ -107,8 +108,8 @@ class RunTreeConfig:
     compact_ancestry: bool = False
 
     def __post_init__(self):
-        if self.reconciliation_policy not in {"common-refinement", "segment-chaining", "anchor-chaining"}:
-            raise ValueError("reconciliation_policy must be common-refinement, segment-chaining, or anchor-chaining")
+        if self.reconciliation_policy not in {"block-aware", "common-refinement", "segment-chaining", "anchor-chaining"}:
+            raise ValueError("reconciliation_policy must be block-aware, common-refinement, segment-chaining, or anchor-chaining")
         region = (self.region_chrom, self.region_start, self.region_end)
         if any(value is not None for value in region) and not (
             self.region_chrom and self.region_start is not None and self.region_end is not None and
@@ -165,6 +166,8 @@ def run_tree(
     else:
         extractor = _build_extractor(config)
     identity = _run_identity(config, plan, leaf_blocks, hal_info)
+    if config.backend == "saved" and extractor is not None:
+        identity["saved_edges"] = extractor.identity
     if config.backend in {"hal-psl-conservative", "hal-psl-piecewise", "hal-synteny-overlay"} and extractor is not None:
         identity["psl_extractor"] = extractor.identity()
     plan_payload = {
@@ -183,6 +186,10 @@ def run_tree(
     stage_start = time.perf_counter()
     _init_leaf_packages_from_plan(plan, leaf_blocks, output, config.resume, identity, config, extractor)
     profile_stages["leaf_block_construction"] += time.perf_counter() - stage_start
+    internal_extractor = extractor
+    if config.reconciliation_policy == "block-aware" and config.backend == "hal-synteny-overlay":
+        from .psl_extract import HalPslPiecewiseExtractor
+        internal_extractor = HalPslPiecewiseExtractor(config.hal)
     packages = {
         node_id: load_package(nodes_dir / node_id, node_id, plan.node_to_hal[node_id])
         for node_id in plan.node_to_hal
@@ -208,14 +215,22 @@ def run_tree(
             continue
         stage_start = time.perf_counter()
         left_result = _extract_child_edge(
-            extractor, left_package, step.left_child, step.node_id, step.left_hal_genome,
+            extractor if left_package.manifest.get("kind") == "leaf" else internal_extractor,
+            left_package, step.left_child, step.node_id, step.left_hal_genome,
             step.hal_genome, left_package.blocks
         )
         right_result = _extract_child_edge(
-            extractor, right_package, step.right_child, step.node_id, step.right_hal_genome,
+            extractor if right_package.manifest.get("kind") == "leaf" else internal_extractor,
+            right_package, step.right_child, step.node_id, step.right_hal_genome,
             step.hal_genome, right_package.blocks
         )
         profile_stages["native_edge_extraction"] += time.perf_counter() - stage_start
+        from .block_inputs import namespace_hypothesis, normalize_edge_runs
+
+        for_block_aware = config.reconciliation_policy == "block-aware"
+        normalize = normalize_edge_runs if for_block_aware else lambda rows: tuple(map(namespace_hypothesis, rows))
+        left_result = replace(left_result, runs=normalize(left_result.runs))
+        right_result = replace(right_result, runs=normalize(right_result.runs))
         left_runs = [run.to_parent_mapped_run() for run in left_result.runs]
         right_runs = [run.to_parent_mapped_run() for run in right_result.runs]
         stage_start = time.perf_counter()
@@ -235,6 +250,7 @@ def run_tree(
                 preserve_atomic_boundaries=config.reconciliation_policy == "common-refinement",
                 segment_chaining=config.reconciliation_policy == "segment-chaining",
                 anchor_chaining=config.reconciliation_policy == "anchor-chaining",
+                block_aware=config.reconciliation_policy == "block-aware",
                 guide_tree_id=plan.tree_sha256,
             ),
             profile=profile_stages if config.profile else None,
@@ -325,14 +341,12 @@ def run_tree(
         },
     )
     _write_tree_statistics(output, plan)
-    if config.downward_refinement and not config.compact_ancestry:
+    if config.downward_refinement or config.reconciliation_policy == "block-aware":
         from .downward import refine_tree
         stage_start = time.perf_counter()
         refine_tree(tree_path=tree_path, node_map_path=node_map_path, output_dir=output,
                     resume=config.resume and not config.force_node)
         profile_stages["downward_refinement"] += time.perf_counter() - stage_start
-    elif config.downward_refinement and config.compact_ancestry:
-        profile_stages["compact_boundary_propagation"] += 0.0
     if config.profile:
         profile = {
             "version": "1",
@@ -384,8 +398,8 @@ def _init_leaf_packages_from_plan(
     config: RunTreeConfig,
     extractor: EdgeExtractor | None = None,
 ) -> None:
-    if config.leaf_init not in {"supplied", "halsynteny", "native"}:
-        raise CheckpointError("leaf_init must be supplied, native, or halsynteny")
+    if config.leaf_init not in {"supplied", "halsynteny", "native", "saved"}:
+        raise CheckpointError("leaf_init must be supplied, native, halsynteny, or saved")
     if config.leaf_init == "halsynteny":
         if not is_hal_backend(config.backend) or not config.hal:
             raise CheckpointError("--leaf-init halsynteny requires --hal and a HAL-backed backend")
@@ -399,7 +413,21 @@ def _init_leaf_packages_from_plan(
         return
     by_leaf: dict[str, list[dict[str, str]]] = defaultdict(list)
     leaves = {node_id for node_id, hal in plan.node_to_hal.items() if not any(step.node_id == node_id for step in plan.steps)}
-    if config.leaf_init == "native":
+    saved_sources = {}
+    if config.leaf_init == "saved":
+        if config.backend != "saved":
+            raise CheckpointError("--leaf-init saved requires --backend saved")
+        parents = {child: step.node_id for step in plan.steps for child in (step.left_child, step.right_child)}
+        for leaf in sorted(leaves):
+            sources = extractor.seed_blocks(leaf, parents[leaf])
+            for block in sources:
+                components = block.placements[0].components
+                saved_sources[leaf, block.block_id] = block
+                by_leaf[leaf].append({"leaf": leaf, "block_id": block.block_id,
+                    "chrom": components[0].child_chrom, "start": min(p.child_start for p in components),
+                    "end": max(p.child_end for p in components), "strand": "+", "copy_id": block.copy_id,
+                    "status": "unique", "source": block.placements[0].provenance})
+    elif config.leaf_init == "native":
         if not config.hal:
             raise CheckpointError("--hal is required with --leaf-init native")
         native = extractor if isinstance(extractor, NativeSegmentExtractor) else NativeSegmentExtractor(config.hal, Path(output_dir) / ".native-cache")
@@ -436,14 +464,22 @@ def _init_leaf_packages_from_plan(
             start = int(row["start"])
             end = int(row["end"])
             previous_max_end = max_end_by_chrom.get(row["chrom"])
-            if previous_max_end is not None and start < previous_max_end:
+            if config.leaf_init != "saved" and previous_max_end is not None and start < previous_max_end:
                 raise CheckpointError(f"overlapping seed blocks for leaf {leaf!r}")
             max_end_by_chrom[row["chrom"]] = max(previous_max_end or 0, end)
             block_id = row["block_id"]
             blocks.append(NodeBlock(block_id, leaf, row["chrom"], start, end, "leaf_seed", row["status"]))
-            node_occurrences.append(
-                NodeBlockOccurrence(block_id, leaf, row["chrom"], start, end, f"{block_id}.node", row["copy_id"], row["status"], block_id)
-            )
+            source_block = saved_sources.get((leaf, block_id))
+            occurrence_id = source_block.occurrence_id if source_block is not None else f"{block_id}.node"
+            node_occurrences.append(NodeBlockOccurrence(block_id, leaf, row["chrom"], start,
+                end, occurrence_id, row["copy_id"], row["status"], block_id))
+            if source_block is not None:
+                components = source_block.placements[0].components
+                for lo, hi in sorted({(p.child_start, p.child_end) for p in components}):
+                    leaf_occurrences.append(LeafOccurrence(block_id, occurrence_id, leaf,
+                        row["chrom"], lo, hi, "+", row["copy_id"], row["status"], row["source"],
+                        leaf, row["chrom"], lo, hi))
+                continue
             leaf_occurrences.append(
                 LeafOccurrence(
                     block_id,
@@ -473,11 +509,16 @@ def _init_leaf_packages_from_plan(
             "parameters": leaf_parameters,
             "run_identity": identity,
             "warnings": [],
+            "saved_block_groups": config.leaf_init == "saved",
         }
         _write_leaf_checkpoint(path, tuple(blocks), tuple(node_occurrences), tuple(leaf_occurrences), manifest)
 
 
 def _extract_child_edge(extractor, package, child_node, parent_node, child_genome, parent_genome, blocks):
+    if (package.manifest.get("grouped_halsynteny") and package.parent_edge_runs
+            and package.manifest.get("parent_node") == parent_node):
+        return EdgeExtractionResult(package.parent_edge_runs, (), "halSynteny-leaf",
+                                    {"halSynteny": package.manifest.get("tool_version", "recorded")}, ())
     if getattr(extractor, "backend", "") == "hal-synteny-overlay" and package.manifest.get("kind") == "leaf":
         raw_path = package.path / "raw_halsynteny.psl"
         if raw_path.exists():
@@ -489,6 +530,9 @@ def _extract_child_edge(extractor, package, child_node, parent_node, child_genom
         return EdgeExtractionResult(package.parent_edge_runs, (), "halSynteny-leaf",
             {"halSynteny": package.manifest.get("tool_version", "recorded")}, (),
             ("leaf checkpoint contains exact halSynteny fragment mappings",))
+    if getattr(extractor, "backend", "") == "saved":
+        return extractor.extract(child_node, parent_node, child_genome, parent_genome, blocks,
+                                 preserve_supplied=package.manifest.get("saved_block_groups", False))
     return extractor.extract(child_node_id=child_node, parent_node_id=parent_node, child_hal_genome=child_genome,
                              parent_hal_genome=parent_genome, child_blocks=blocks)
 
@@ -628,12 +672,36 @@ def _init_halsynteny_leaf_packages(plan, output_dir, identity, config, initializ
         if path.joinpath("COMPLETE").exists() and resume and _can_reuse(path, parameters, {}, identity):
             continue
         blocks = tuple(result.blocks)
+        grouped_halsynteny = config.reconciliation_policy == "block-aware"
+        grouped_sources = {}
+        if grouped_halsynteny:
+            from .block_inputs import block_runs, psl_blocks_from_text
+            for group in psl_blocks_from_text(result.raw_psl, "raw_halsynteny.psl"):
+                grouped_sources[group.block_id] = group
+            blocks = tuple(
+                NodeBlock(group.block_id, leaf, pairs[0].child_chrom,
+                          min(pair.child_start for pair in pairs), max(pair.child_end for pair in pairs),
+                          "halsynteny_chain")
+                for group in grouped_sources.values() for pairs in (group.placements[0].components,)
+            )
+            grouped_runs = tuple(block_runs(grouped_sources.values(), leaf, step.node_id))
+            result = replace(result, runs=grouped_runs)
+            parameters["normalized_mapping_sha256"] = _normalized_runs_checksum(grouped_runs)
         runs_by_occurrence: dict[tuple[str, str, str], list[EdgeMappingRun]] = defaultdict(list)
         for run in result.runs:
             runs_by_occurrence[(run.child_block_id, run.child_occurrence_id, run.copy_id)].append(run)
         node_occ_rows = []
         leaf_occ_rows = []
         for block in blocks:
+            if grouped_halsynteny:
+                group = grouped_sources[block.block_id]
+                node_occ_rows.append(NodeBlockOccurrence(block.block_id, leaf, block.chrom,
+                    block.start, block.end, group.occurrence_id, group.copy_id, "unique", block.block_id))
+                for pair in group.placements[0].components:
+                    leaf_occ_rows.append(LeafOccurrence(block.block_id, group.occurrence_id,
+                        leaf, block.chrom, pair.child_start, pair.child_end, "+", group.copy_id,
+                        "unique", "halSynteny", leaf, block.chrom, pair.child_start, pair.child_end))
+                continue
             alternatives = sorted((key, rows) for key, rows in runs_by_occurrence.items() if key[0] == block.block_id)
             for (_, occurrence_id, copy_id), rows in alternatives:
                 status = rows[0].status
@@ -648,7 +716,8 @@ def _init_halsynteny_leaf_packages(plan, output_dir, identity, config, initializ
         manifest = {"version": __version__, "schema_version": CHECKPOINT_SCHEMA_VERSION, "node_id": leaf,
                     "hal_genome": plan.node_to_hal[leaf], "parent_node": step.node_id, "kind": "leaf",
                     "tree_sha256": plan.tree_sha256, "node_map_sha256": plan.node_map_sha256,
-                    "parameters": parameters, "run_identity": identity, "tool_version": result.tool_versions.get("halSynteny", "unknown"),
+                    "parameters": parameters, "run_identity": identity, "grouped_halsynteny": grouped_halsynteny,
+                    "tool_version": result.tool_versions.get("halSynteny", "unknown"),
                     "hal_sha256": initializer.hal_checksum, "command": list(result.command),
                     "raw_psl_sha256": hashlib.sha256(result.raw_psl.encode()).hexdigest(),
                     "normalized_mapping_sha256": _normalized_runs_checksum(result.runs),
@@ -683,65 +752,20 @@ def _propagate_leaf_occurrences(
     left_package: NodePackage,
     right_package: NodePackage,
 ) -> list[LeafOccurrence]:
-    by_package = {"left": left_package, "right": right_package}
+    from .ancestry import project_leaf_link
+
     occurrence_lookup = {
-        side: _index_leaf_occurrences(package.leaf_occurrences)
-        for side, package in by_package.items()
+        "left": _index_leaf_occurrences(left_package.leaf_occurrences),
+        "right": _index_leaf_occurrences(right_package.leaf_occurrences),
     }
-    output: list[LeafOccurrence] = []
-    counters: dict[str, int] = defaultdict(int)
-    for occurrence in sorted(reconciled, key=lambda row: (row.block_id, row.child_side, row.child_block_id, row.anc_start)):
-        candidates = occurrence_lookup[occurrence.child_side].get(
-            (occurrence.child_block_id, occurrence.chrom), ()
-        )
-        for leaf_occurrence in candidates:
-            overlap_start = max(leaf_occurrence.node_start, occurrence.start)
-            overlap_end = min(leaf_occurrence.node_end, occurrence.end)
-            if overlap_end <= overlap_start:
-                continue
-            projected = _project_leaf(leaf_occurrence, overlap_start, overlap_end)
-            if occurrence.strand == "+":
-                ancestor_start = occurrence.anc_start + (overlap_start - occurrence.start)
-                ancestor_end = occurrence.anc_start + (overlap_end - occurrence.start)
-            else:
-                ancestor_start = occurrence.anc_end - (overlap_end - occurrence.start)
-                ancestor_end = occurrence.anc_end - (overlap_start - occurrence.start)
-            counters[occurrence.block_id] += 1
-            output.append(
-                LeafOccurrence(
-                    occurrence.block_id,
-                    f"{occurrence.block_id}.leaf{counters[occurrence.block_id]:06d}",
-                    projected.leaf,
-                    projected.chrom,
-                    projected.start,
-                    projected.end,
-                    projected.strand,
-                    projected.copy_id,
-                    projected.status if occurrence.status == "unique" else occurrence.status,
-                    projected.source,
-                    occurrence.ancestor,
-                    occurrence.anc_chrom,
-                    ancestor_start,
-                    ancestor_end,
-                )
-            )
-            output[-1] = LeafOccurrence(
-                output[-1].block_id,
-                output[-1].occurrence_id,
-                output[-1].leaf,
-                output[-1].chrom,
-                output[-1].start,
-                output[-1].end,
-                compose_strands(projected.strand, occurrence.strand),
-                output[-1].copy_id,
-                output[-1].status,
-                output[-1].source,
-                output[-1].node,
-                output[-1].node_chrom,
-                output[-1].node_start,
-                output[-1].node_end,
-            )
-    return output
+    output = []
+    for link in reconciled:
+        for row in occurrence_lookup[link.child_side].get((link.child_block_id, link.chrom), ()):
+            projected = project_leaf_link(row, link)
+            if projected is not None:
+                output.append(projected)
+    return sorted(output, key=lambda item: (item.block_id, item.leaf, item.chrom,
+                                            item.start, item.end, item.occurrence_id))
 
 
 def _index_leaf_occurrences(occurrences: tuple[LeafOccurrence, ...]):
@@ -755,31 +779,6 @@ def _index_leaf_occurrences(occurrences: tuple[LeafOccurrence, ...]):
         )))
         for key, rows in indexed.items()
     }
-
-
-def _project_leaf(occurrence: LeafOccurrence, node_start: int, node_end: int) -> LeafOccurrence:
-    if occurrence.strand == "+":
-        start = occurrence.start + (node_start - occurrence.node_start)
-        end = occurrence.start + (node_end - occurrence.node_start)
-    else:
-        start = occurrence.end - (node_end - occurrence.node_start)
-        end = occurrence.end - (node_start - occurrence.node_start)
-    return LeafOccurrence(
-        occurrence.block_id,
-        occurrence.occurrence_id,
-        occurrence.leaf,
-        occurrence.chrom,
-        start,
-        end,
-        occurrence.strand,
-        occurrence.copy_id,
-        occurrence.status,
-        occurrence.source,
-        occurrence.node,
-        occurrence.node_chrom,
-        node_start,
-        node_end,
-    )
 
 
 def _write_leaf_checkpoint(
@@ -817,6 +816,8 @@ def _write_internal_checkpoint(
         "node_occurrences.tsv": lambda p: write_node_occurrences(p, node_occurrences),
         "leaf_occurrences.tsv": lambda p: write_leaf_occurrences(p, leaf_occurrences),
         "parent_blocks.tsv": lambda p: write_parent_blocks(p, result.blocks),
+        "final_parent_blocks.tsv": lambda p: write_parent_blocks(p, result.final_blocks),
+        "ancestry_links.tsv": lambda p: write_reconciled_occurrences(p, result.occurrences),
         "atomic_intervals.tsv": lambda p: write_atomic_intervals(p, result.atomic_intervals),
         "provenance.tsv": lambda p: write_provenance(p, result.provenance),
         "conflicts.tsv": lambda p: write_conflicts(p, result.conflicts),
@@ -832,7 +833,6 @@ def _write_internal_checkpoint(
         "summary.json": lambda p: write_summary(p, {"version": __version__, "blocks": len(blocks), "leaf_occurrences": len(leaf_occurrences), "ancestry_links": len(result.occurrences), "compact_ancestry": compact_ancestry, "conflicts": len(result.conflicts), "unmapped_edge_evidence": len(left_unmapped) + len(right_unmapped), "node_statistics": result.statistics or {}, "merge_rejection_counts": (result.statistics or {}).get("merge_rejection_counts", {})}),
     }
     if compact_ancestry:
-        writers["ancestry_links.tsv"] = lambda p: write_reconciled_occurrences(p, result.occurrences)
         writers["boundary_events.tsv"] = lambda p: _write_boundary_events(p, blocks)
     writers.update({name: (lambda p, value=content: p.write_text(value, encoding="utf-8"))
                     for name, content in extraction_artifacts})
@@ -928,6 +928,9 @@ def _run_identity(
         "leaf_seed_sha256": sha256_file(leaf_seed) if leaf_seed is not None and leaf_seed.exists() else "",
         "backend": config.backend,
         "fake_mapping_sha256": sha256_file(config.fake_mappings) if config.fake_mappings else "",
+        "saved_manifest_sha256": sha256_file(config.saved_edges) if config.saved_edges else "",
+        "reconciliation_semantics": "paired-block-membership-v1",
+        "reconciliation_policy": config.reconciliation_policy,
     }
     from .downward import downward_identity
     identity["downward"] = downward_identity()
@@ -1071,6 +1074,11 @@ def _forced_nodes(plan: TraversalPlan, force_node: str | None) -> set[str]:
 
 
 def _build_extractor(config: RunTreeConfig, cache_dir: str | Path | None = None) -> EdgeExtractor:
+    if config.backend == "saved":
+        from .block_inputs import SavedEdgeExtractor
+        if not config.saved_edges:
+            raise CheckpointError("--saved-edges is required with --backend saved")
+        return SavedEdgeExtractor(config.saved_edges)
     if config.backend == "fake":
         if not config.fake_mappings:
             raise CheckpointError("--fake-mappings is required for the fake backend")

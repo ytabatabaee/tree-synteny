@@ -9,12 +9,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from hal_multisynteny.extract import EdgeExtractionResult, ExtractionError
-from hal_multisynteny.io import read_edge_mapping_runs, write_edge_mapping_runs
-from hal_multisynteny.models import NodeBlock
-from hal_multisynteny.psl_extract import HalPslConservativeExtractor
-from hal_multisynteny.reconcile import ReconcileConfig, _Atom, merge_decision, reconcile_node
-from hal_multisynteny.runner import NodePackage, _update_node_statistics
+from tree_synteny.extract import EdgeExtractionResult, ExtractionError
+from tree_synteny.io import read_edge_mapping_runs, write_edge_mapping_runs
+from tree_synteny.models import NodeBlock
+from tree_synteny.psl_extract import HalPslConservativeExtractor
+from tree_synteny.reconcile import ReconcileConfig, _Atom, merge_decision, reconcile_node
+from tree_synteny.runner import NodePackage, _update_node_statistics
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tiny_hal"
 
@@ -159,7 +159,7 @@ def test_ambiguous_status_accounting_is_per_input_not_record_or_component(tmp_pa
 
 @pytest.mark.parametrize("change", ["parser", "schema", "policy", "tool", "hal"])
 def test_extractor_resume_identity_changes(tmp_path, monkeypatch, change):
-    from hal_multisynteny import psl_extract
+    from tree_synteny import psl_extract
 
     ex = fake_extractor(tmp_path, capture("forward"))
     identity = ex.identity()
@@ -208,8 +208,8 @@ def test_ambiguous_psl_cannot_be_normalized_by_unique_sibling(tmp_path):
 
 
 def test_hal_metadata_topology_does_not_relax_guide_tree_requirement():
-    from hal_multisynteny.hal import _parse_parent_map
-    from hal_multisynteny.tree import TreeError, parse_newick
+    from tree_synteny.hal import _parse_parent_map
+    from tree_synteny.tree import TreeError, parse_newick
 
     assert _parse_parent_map("(child:1)parent;") == {"child": "parent"}
     assert _parse_parent_map("(a,b,c)parent;") == {"a": "parent", "b": "parent", "c": "parent"}

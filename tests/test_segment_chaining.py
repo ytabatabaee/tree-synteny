@@ -3,10 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from hal_multisynteny.extract import NativeSegmentExtractor, _IntervalIndex
-from hal_multisynteny.models import NodeBlock, ParentMappedRun
-from hal_multisynteny.reconcile import ReconcileConfig, reconcile_node
-from hal_multisynteny.runner import RunTreeConfig, run_tree
+from tree_synteny.extract import NativeSegmentExtractor, _IntervalIndex
+from tree_synteny.models import NodeBlock, ParentMappedRun
+from tree_synteny.reconcile import ReconcileConfig, reconcile_node
+from tree_synteny.runner import RunTreeConfig, run_tree
 
 
 def _run(child, block, start, end, parent_start, parent_end, strand="+"):

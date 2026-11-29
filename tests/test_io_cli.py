@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from hal_multisynteny.cli import main
-from hal_multisynteny.io import read_runs
+from tree_synteny.cli import main
+from tree_synteny.io import read_runs
 
 HEADER = [
     "anchor_id",

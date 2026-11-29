@@ -11,10 +11,10 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from hal_multisynteny.io import write_edge_mapping_runs, write_unmapped_edge_evidence
-from hal_multisynteny.models import NodeBlock
-from hal_multisynteny.psl_extract import HalPslConservativeExtractor
-from hal_multisynteny.runner import RunTreeConfig, load_package, run_tree
+from tree_synteny.io import write_edge_mapping_runs, write_unmapped_edge_evidence
+from tree_synteny.models import NodeBlock
+from tree_synteny.psl_extract import HalPslConservativeExtractor
+from tree_synteny.runner import RunTreeConfig, load_package, run_tree
 
 
 def pilot(output: Path) -> dict[str, object]:

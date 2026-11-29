@@ -1,12 +1,12 @@
 # Run visualization
 
-`hal-multisynteny visualize-run` renders stored checkpoint evidence into a
+`tree-synteny visualize-run` renders stored checkpoint evidence into a
 self-contained HTML file; it never invokes HAL tools. For example:
 
 ```bash
-hal-multisynteny visualize-run --run-dir pilot-run --node PalaeognathaeAnc0 \
+tree-synteny visualize-run --run-dir pilot-run --node PalaeognathaeAnc0 \
   --output pilot-run/visualization.html
-hal-multisynteny visualize-run --run-dir pilot-run --node PalaeognathaeAnc0 \
+tree-synteny visualize-run --run-dir pilot-run --node PalaeognathaeAnc0 \
   --chrom chr1 --start 1000000 --end 2000000 --output pilot-run/chr1.html
 ```
 

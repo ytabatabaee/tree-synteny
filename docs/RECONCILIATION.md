@@ -1,0 +1,41 @@
+# Input formats and reconciliation
+
+## Exact mappings and supplied blocks
+
+Coordinates are zero-based and half-open. Each exact run has equal child and parent lengths. The strand describes the child relative to the parent. PSL and ChainNet import preserve paired components, supplied block membership, and source provenance. For ChainNet, the source chain query is the child and its target is the parent. Use `net_side` to choose which axis the net file indexes. A nested fill has its own identity, containing fill, and gap coordinates.
+
+For a single node, `reconcile-node` accepts `--left-runs` and `--right-runs` as [parent-run TSVs](LEGACY_WORKFLOWS.md). Each side can instead use `--left-source` or `--right-source` with a JSON descriptor. For `run-tree --backend saved --saved-edges edges.json`, use descriptors in an `edges` array. Paths are relative to the descriptor or manifest.
+
+```json
+{
+  "edges": [
+    {"child": "A", "parent": "n1", "format": "psl", "path": "A-to-n1.psl"},
+    {"child": "B", "parent": "n1", "format": "chain-net",
+     "chains": "B-to-n1.chain", "path": "B.net", "net_side": "query"},
+    {"child": "n1", "parent": "root", "format": "edge-tsv", "path": "n1-to-root.tsv"}
+  ]
+}
+```
+
+Use one descriptor for every edge in your tree. With `--leaf-init saved`, leaf descriptors need PSL or ChainNet block groupings. With supplied leaf seeds, the saved mapping coordinates are clipped to those seeds. At an internal node, every saved format supplies exact edge mappings and the current node blocks provide the grouping. The original identifiers in an internal edge TSV label input evidence.
+
+Use `--copy-id-scope local` for edge-local copy labels. Use `--copy-id-scope global` only when corresponding copies across children have been established. Multiple placements of the same interval can be represented by hypothesis IDs instead of copy IDs. Hypothesis IDs are namespaced by edge.
+
+## Spans and support
+
+The block-aware policy retains short alignment components when grouping. The allowed parent and child gaps are set by `--max-merge-gap` and `--max-child-gap`. Compatible components can support the same ancestral span even when an individual child has a gap. Exact occurrence coordinates only come from paired support. Changes of chromosome, orientation, order, or comparable copy identity break a continuing track. Supplied block boundaries remain constraints. The single-node result gives all blocks in `*.blocks.tsv` and the explicit final size subset in `*.final_blocks.tsv`.
+
+Tree runs using the block-aware policy finalize automatically. `--downward-refinement` requests finalization for the historical traversal policies. Finalization propagates cuts in both directions until accepted mappings have a consistent partition. Ambiguous mappings retain their exact evidence and possible boundary images. They cannot impose a guaranteed cut. Explicit and compact ancestry store the same immediate links. A compact run resolves extant coordinates on query or export.
+
+## Global output
+
+- `families.tsv` groups finalized pieces by connected accepted correspondences. Clade-restricted families have an anchor below the root. The size annotation uses the largest span among the highest pieces.
+- `pieces.tsv` contains local piece coordinates, original block IDs for split lineage, family membership, and anchor status.
+- `edge_support.tsv` gives exact child and parent coordinate pairs. the `family_link` column records whether the support joins two family pieces. `unresolved.tsv` gives unresolved edge runs with their hypothesis IDs, and `unmapped.tsv` records lack of mapping evidence.
+- `export-descendants` streams extant coordinates and strand relative to each highest family piece. An occurrence may have several exact runs. A family spanning distinct copy tracks may have more than one highest piece.
+
+A family definition reflects accepted coordinate correspondence. The output distinguishes unavailable projections from biological absence and records ambiguity for interpretation.
+
+## Remaining research questions
+
+The block-aware policy makes local grouping decisions under a specified tree and gap limits. Its biological accuracy, ambiguity calibration, and whole-genome scaling require further evaluation. Legacy atom and chaining policies are documented as experimental workflows.

@@ -14,16 +14,16 @@ import pytest
 from test_psl_extract import capture
 from test_tree_runner import write_fake_hal_tools, write_pilot_inputs
 
-from hal_multisynteny.extract import ExtractionError
-from hal_multisynteny.io import (
+from tree_synteny.extract import ExtractionError
+from tree_synteny.io import (
     read_edge_mapping_runs,
     read_parent_runs,
     write_edge_mapping_runs,
     write_parent_runs,
 )
-from hal_multisynteny.models import NodeBlock
-from hal_multisynteny.reconcile import ReconcileConfig, reconcile_node
-from hal_multisynteny.runner import (
+from tree_synteny.models import NodeBlock
+from tree_synteny.reconcile import ReconcileConfig, reconcile_node
+from tree_synteny.runner import (
     CheckpointError,
     NodePackage,
     RunTreeConfig,
@@ -31,7 +31,7 @@ from hal_multisynteny.runner import (
     load_package,
     run_tree,
 )
-from hal_multisynteny.synteny_overlay import (
+from tree_synteny.synteny_overlay import (
     HalSyntenyEdgeExtractor,
     overlay_node_blocks_on_chains,
     parse_synteny_chains,
@@ -404,7 +404,7 @@ def test_equivalent_strand_frames_deduplicate_without_copy_inference():
 
 @pytest.mark.parametrize("field", ["parser", "schema", "policy", "inherited_policy", "hal"])
 def test_overlay_identity_invalidation(tmp_path, monkeypatch, field):
-    from hal_multisynteny import synteny_overlay
+    from tree_synteny import synteny_overlay
 
     _, _, _, _, _, hal = fake_tools(tmp_path, monkeypatch)
     extractor = HalSyntenyEdgeExtractor(hal)
@@ -424,7 +424,7 @@ def test_overlay_identity_invalidation(tmp_path, monkeypatch, field):
 
 
 def test_chain_barrier_runtime_invariant():
-    from hal_multisynteny.reconcile import BarrierInvariantError, _Atom, _validate_barrier_group
+    from tree_synteny.reconcile import BarrierInvariantError, _Atom, _validate_barrier_group
 
     runs = [r.to_parent_mapped_run() for r in overlay(row() + "\n" + row(10, 10, 10))[0]]
     atoms = [_Atom("chrP", r.parent_start, r.parent_end, (r,), (), "left_only", True) for r in runs]
@@ -433,8 +433,8 @@ def test_chain_barrier_runtime_invariant():
 
 
 def test_known_duplicate_leaf_copies_survive_second_overlay_level(tmp_path):
-    from hal_multisynteny.models import LeafOccurrence
-    from hal_multisynteny.runner import _propagate_leaf_occurrences
+    from tree_synteny.models import LeafOccurrence
+    from tree_synteny.runner import _propagate_leaf_occurrences
 
     base = overlay(row())[0][0].to_parent_mapped_run()
     # First-level mappings already have established, edge-local biological copies.
@@ -568,7 +568,7 @@ def test_filtered_foreign_chain_inside_same_chain_gap():
 
 
 def test_overlay_leaf_initialization_uses_audited_reverse_components(tmp_path, monkeypatch):
-    from hal_multisynteny.synteny_overlay import HalSyntenyOverlayLeafInitializer
+    from tree_synteny.synteny_overlay import HalSyntenyOverlayLeafInitializer
 
     _, _, _, _, tool, hal = fake_tools(tmp_path, monkeypatch)
     tool.write_text(
