@@ -252,9 +252,12 @@ def _project(parent, child, runs, boundaries):
                 )
                 if ambiguous:
                     ambiguous_cuts.add((block.block_id, coordinate))
-            if not uncertain and any(not origin["ambiguous"] for origin in origins):
-                if block.start < coordinate < block.end:
-                    cuts[block.block_id].add(coordinate)
+            if (
+                not uncertain
+                and any(not origin["ambiguous"] for origin in origins)
+                and block.start < coordinate < block.end
+            ):
+                cuts[block.block_id].add(coordinate)
     # Duplicate runs/origins are retained in stored provenance but not duplicated events.
     return (
         [json.loads(key) for key in sorted({_key(event) for event in events})],
@@ -350,7 +353,7 @@ def close_boundary_partitions(packages, edges, *, with_origins=False):
             for point in (block.start, block.end):
                 points[key].add(point)
                 origins[key, point].add((node, block.block_id, block.chrom, point))
-    for (_parent, _child), runs in edges.items():
+    for runs in edges.values():
         for run in runs:
             if not accepted_mapping(run):
                 continue

@@ -7,9 +7,9 @@ import pytest
 from tree_synteny.ancestry import get_descendant_occurrences
 from tree_synteny.io import (
     read_leaf_occurrences,
-    write_reconciled_occurrences,
     write_leaf_occurrences,
     write_node_blocks,
+    write_reconciled_occurrences,
 )
 from tree_synteny.models import LeafOccurrence, NodeBlock
 from tree_synteny.reconcile import ReconciledOccurrence

@@ -124,15 +124,26 @@ def test_multilevel_saved_coordinates_family_identity_and_compact_parity(tmp_pat
     manifest.write_text(json.dumps({"edges": [
         {"child": a, "parent": b, "format": "edge-tsv", "path": f"{a}-{b}.tsv"} for a, b in mappings
     ]}))
-    params = dict(backend="saved", saved_edges=str(manifest), reconciliation_policy="block-aware",
-                  max_merge_gap=12, max_child_gap=12, min_block_length=50)
+    params = {
+        "backend": "saved",
+        "saved_edges": str(manifest),
+        "reconciliation_policy": "block-aware",
+        "max_merge_gap": 12,
+        "max_child_gap": 12,
+        "min_block_length": 50,
+    }
     payloads, occurrences = [], []
     for compact in (False, True):
         for (a, b), runs in mappings.items():
             write_edge_mapping_runs(tmp_path / f"{a}-{b}.tsv", list(reversed(runs)) if compact else runs)
         out = tmp_path / ("compact" if compact else "explicit")
         config = RunTreeConfig(**params, compact_ancestry=compact)
-        args = dict(tree_path=tree, node_map_path=node_map, leaf_blocks=seeds, output_dir=out)
+        args = {
+            "tree_path": tree,
+            "node_map_path": node_map,
+            "leaf_blocks": seeds,
+            "output_dir": out,
+        }
         run_tree(**args, config=config)
         downward = out / "downward"
         export = out / "descendants.tsv"

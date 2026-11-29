@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.validate_tiny_hal_outputs import validate_audits, validate_run
 from tree_synteny.audit import audit_liftover
 from tree_synteny.audit_workflow import (
     assess_audit,
@@ -23,7 +24,6 @@ from tree_synteny.hal import inspect_hal
 from tree_synteny.models import NodeBlock
 from tree_synteny.runner import RunTreeConfig, load_package, run_tree
 from tree_synteny.tree import build_traversal_plan
-from scripts.validate_tiny_hal_outputs import validate_audits, validate_run
 
 pytestmark = pytest.mark.hal
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 
 from .extract import EdgeExtractionResult, ExtractionError, _IntervalIndex, parse_halsynteny_rows
@@ -339,7 +340,7 @@ def normalize_edge_runs(runs):
                                        run.parent_start, run.parent_end, run.strand)
             placement = list(asdict(component).values())
             hypothesis = stable_id("alternative-", placement)
-            for start, end in zip(points, points[1:]):
+            for start, end in pairwise(points):
                 pair = component.clip("child", start, end)
                 ambiguous = any(start < hi and lo < end for lo, hi in overlaps)
                 clipped = replace(run, **asdict(pair), source_anchor_id=f"{run.source_anchor_id}:{start}-{end}",
