@@ -1,0 +1,17 @@
+name: treesynteny
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.12
+  - cactus=3.3.0
+  - pip
+  - hatchling>=1.24
+  - ucsc-fatotwobit=502
+  - ucsc-twobitinfo=502
+  - ucsc-pslpostarget=502
+  - ucsc-axtchain=502
+  - ucsc-chainsort=502
+  - ucsc-chainnet=502
+  - ucsc-netsyntenic=502

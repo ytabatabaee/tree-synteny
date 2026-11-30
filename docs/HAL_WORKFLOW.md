@@ -2,25 +2,30 @@
 
 `run-hal` takes a decompressed HAL file and an optional JSON configuration. It reads the HAL's named binary tree with `halStats --tree` and uses the HAL genome IDs directly. Use the example configuration to apply a 5 kb minimum span to finalized root blocks.
 
-On a new server, clone the repository and install it into a Python 3.10 or newer environment.
+For a local run, install the environment and choose `--executor local`. [Installation instructions](../README.md#installation).
+
+## Install on a Slurm cluster
+
+From the repository root, set `treesynteny_env` to an absolute path on storage shared by the login and compute nodes. Create the environment once, then use the same path for each command.
 
 ```sh
-git clone https://github.com/ytabatabaee/tree-synteny.git
-cd tree-synteny
-python -m pip install .
+treesynteny_env=/shared/path/treesynteny-env
+micromamba create --strict-channel-priority --prefix "$treesynteny_env" --file environment.yml
+micromamba run -p "$treesynteny_env" python -m pip install --no-build-isolation --no-deps .
+micromamba run -p "$treesynteny_env" halStats /shared/data/AnuraAnc5.hal --tree
 ```
 
-Install the [HAL tools](https://github.com/ComparativeGenomicsToolkit/hal) and put `halStats`, `halLiftover`, and `halSynteny` on `PATH` for the default workflow. Stage the decompressed `.hal` input separately. Both local and Slurm runs take its filesystem path.
+Set the account and partition in your configuration if required by your cluster. On Expanse, export `SBATCH_CONSTRAINT=lustre` before launching a workflow that uses Lustre. To inspect the tasks and their dependencies before submitting jobs, add `--dry-run` to the command below. [Expanse storage guide](https://www.sdsc.edu/systems/expanse/user_guide.html#storage).
 
 ```sh
-tree-synteny run-hal \
+micromamba run -p "$treesynteny_env" tree-synteny run-hal \
   --hal /shared/data/AnuraAnc5.hal \
   --config examples/hal-workflow.json \
   --executor slurm \
   --output-dir /shared/runs/anura
 ```
 
-Keep the input HAL, output directory, Python environment, and executables accessible from the workers. Use `--dry-run` to save `dry-run-plan.json` with task names and dependencies. The local executor runs the same graph in a process pool and waits for the output.
+Keep the input HAL and output directory on shared storage too. A dry run saves `dry-run-plan.json`. The local executor runs the same graph in a process pool and waits for the output.
 
 ## Dependencies and resources
 
@@ -36,7 +41,7 @@ After failed jobs have ended, use `--resume` with the same HAL and scientific se
 
 ## Terminal algorithms and filters
 
-`terminal.method` defaults to `halsynteny`. The workflow uses the installed halSynteny defaults unless you supply `min_block_size` or `max_anchor_distance`. For `chain-net`, install `hal2fasta` and the UCSC Kent tools `faToTwoBit`, `twoBitInfo`, `pslPosTarget`, `axtChain`, `chainSort`, `chainNet`, and `netSyntenic`. Chain and net scores and sizes use the tool defaults unless configured:
+`terminal.method` defaults to `halsynteny`. The workflow uses the installed halSynteny defaults unless you supply `min_block_size` or `max_anchor_distance`. To choose ChainNet, set `terminal.method` to `chain-net`. The bundled environment provides the tools for both methods. Use the following settings to override the native chain and net defaults.
 
 - `chain_min_score`, `net_min_space`, `net_min_fill`, and `net_min_score` override the respective native flags.
 - `linear_gap` accepts `medium` or `loose`. If omitted, the workflow supplies the required flag using the Cactus rule, with `medium` below a HAL branch length of 1.0 and `loose` otherwise.

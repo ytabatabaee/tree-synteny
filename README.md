@@ -16,14 +16,39 @@ TreeSynteny is research software. Its family definitions describe correspondence
 
 ## Installation
 
-Use Python 3.10 or newer. Install from the source checkout.
+Clone the repository and run the installation commands from its root.
 
 ```sh
+git clone https://github.com/ytabatabaee/tree-synteny.git
+cd tree-synteny
+```
+
+### Run from a HAL file on Linux
+
+Use Micromamba to install Python 3.12, the HAL tools from Cactus 3.3.0, and the UCSC Kent utilities for ChainNet. This environment was verified on Linux x86-64. [Install Micromamba](https://mamba.readthedocs.io/en/stable/installation/micromamba-installation.html).
+
+```sh
+micromamba create --strict-channel-priority --file environment.yml
+micromamba run -n treesynteny python -m pip install --no-build-isolation --no-deps .
+micromamba run -n treesynteny tree-synteny run-hal --help
+```
+
+Check your decompressed input with `micromamba run -n treesynteny halStats /path/to/alignment.hal --tree`. Run workflow commands with `micromamba run -n treesynteny` or activate the environment first. For a shared cluster, follow the [Slurm installation and launch instructions](docs/HAL_WORKFLOW.md#install-on-a-slurm-cluster).
+
+### Use saved mappings or tools you already have
+
+Create a virtual environment with Python 3.10 or newer. The saved-mapping example below runs in this environment.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
 python -m pip install .
 tree-synteny --help
 ```
 
-For live coordinate extraction, install the [HAL tools](https://github.com/ComparativeGenomicsToolkit/hal) and put them on your `PATH`. The offline example below uses stored edge mappings.
+For live HAL input with this setup, put `halStats`, `halLiftover`, and `halSynteny` on your `PATH`. [HAL installation instructions](https://github.com/ComparativeGenomicsToolkit/hal#installation).
+
+ChainNet uses `halStats`, `halLiftover`, and `hal2fasta` from HAL plus `faToTwoBit`, `twoBitInfo`, `pslPosTarget`, `axtChain`, `chainSort`, `chainNet`, and `netSyntenic` from UCSC. Choose native binaries for your platform and make them available on `PATH`. [UCSC Kent utilities](https://hgdownload.cse.ucsc.edu/admin/exe/).
 
 ## Usage
 
