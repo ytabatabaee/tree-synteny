@@ -86,11 +86,19 @@ def source_identity(run):
     return node, block, occurrence, run.copy_id, species
 
 
+def _structural_copy(run):
+    return run.copy_id or run.projection_copy_id
+
+
+def _run_diagonal(run):
+    offset = run.parent_start - (run.start if run.strand == "+" else -run.end)
+    return run.chrom, run.parent_chrom, run.strand, offset
+
+
 def _canonical_geometry(runs, copy_id):
     diagonals = defaultdict(list)
     for run in runs:
-        offset = run.parent_start - (run.start if run.strand == "+" else -run.end)
-        diagonals[run.chrom, run.parent_chrom, run.strand, offset].append((run.start, run.end))
+        diagonals[_run_diagonal(run)].append((run.start, run.end))
     result = []
     for (child_chrom, parent_chrom, strand, offset), intervals in diagonals.items():
         for lo, hi in union_intervals(intervals):
@@ -144,6 +152,29 @@ def _reversed_order(geometry):
             yield g
 
 
+def _order_conflicts(track, geometry):
+    """Detect reversals on the structural track and report their effective copies."""
+    witnesses = defaultdict(list)
+    for _, stretch in groupby(geometry, key=lambda g: (g.child_chrom, *g.direction)):
+        for g in _reversed_order(list(stretch)):
+            witnesses[g.diagonal].append((g.parent_start, g.parent_end))
+    if not witnesses:
+        return
+
+    intervals = {key: union_intervals(spans) for key, spans in witnesses.items()}
+    ends = {key: [end for _, end in spans] for key, spans in intervals.items()}
+    for run in track:
+        key = _run_diagonal(run)
+        if key not in intervals:
+            continue
+        i = bisect_right(ends[key], run.parent_start)
+        spans = intervals[key]
+        while i < len(spans) and spans[i][0] < run.parent_end:
+            lo, hi = spans[i]
+            yield run.copy_id, run.parent_chrom, max(lo, run.parent_start), min(hi, run.parent_end)
+            i += 1
+
+
 def analyze_projections(records, config):
     """Process complete original occurrences before assigning rows to chromosome shards."""
     originals, placements = defaultdict(list), defaultdict(list)
@@ -153,7 +184,7 @@ def analyze_projections(records, config):
         # Local barriers and status-derived hypotheses annotate the placement.
         # A known structural copy already distinguishes the track; hypotheses
         # distinguish placements whose copy correspondence remains unknown.
-        copy = run.copy_id or run.projection_copy_id
+        copy = _structural_copy(run)
         structural_identity = (*identity[:3], copy, identity[4])
         hypothesis = "" if copy else run.hypothesis_id
         placements[structural_identity, run.child_block_id, run.chrom, hypothesis,
@@ -177,10 +208,16 @@ def analyze_projections(records, config):
                 occupied[(node, block, occurrence, copy, species), chrom] = (
                     [lo for lo, _ in union], [hi for _, hi in union],
                 )
-        for copy, track in geometry_by_copy.items():
-            for _, stretch in groupby(track, key=lambda g: (g.child_chrom, *g.direction)):
-                for g in _reversed_order(list(stretch)):
-                    conflicts[identities[copy], g.parent_chrom, "order_reversal"].append((g.parent_start, g.parent_end))
+        structural_tracks = by_copy
+        if any(r.projection_copy_id for r in by_copy.get("", ())):
+            structural_tracks = defaultdict(list)
+            for run in runs:
+                structural_tracks[_structural_copy(run)].append(run)
+        for copy, track in structural_tracks.items():
+            structural_geometry = (geometry_by_copy[copy] if structural_tracks is by_copy
+                                   else _canonical_geometry(track, copy))
+            for effective_copy, chrom, lo, hi in _order_conflicts(track, structural_geometry):
+                conflicts[identities[effective_copy], chrom, "order_reversal"].append((lo, hi))
         for first, second, lo, hi in _overlapping_pairs(geometry, "child_chrom", "start", "end"):
             for g in (first, second):
                 conflicts[identities[g.copy_id], g.parent_chrom, "competing_placement"].append(g.image(lo, hi))

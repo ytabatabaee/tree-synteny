@@ -71,7 +71,7 @@ class CheckpointError(RuntimeError):
     """Raised for stale, incomplete, or invalid checkpoint packages."""
 
 
-CHECKPOINT_SCHEMA_VERSION = "0.13.0"
+CHECKPOINT_SCHEMA_VERSION = "0.14.0"
 
 
 @dataclass(frozen=True, slots=True)

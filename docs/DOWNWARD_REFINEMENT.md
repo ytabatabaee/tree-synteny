@@ -10,6 +10,8 @@ New cuts enter the same search as the initial endpoints. For example, a cut at p
 
 Competing placement hypotheses are retained as unresolved evidence. They can have diagnostic breakpoint images and do not impose the guaranteed partition. Known copy tracks keep their identities. Each refined piece records its original block, and exact edge support is clipped in both coordinate systems. The finalizer verifies that accepted support has corresponding cuts and that splitting conserves each input block's span.
 
+In block-aware mode, the finalizer tracks the origin of every propagated cut. A cut reachable from an upward block endpoint also splits the coarse partition. For example, if two adjacent blocks from one child align exactly to a single sibling block, the shared boundary splits that sibling's coarse block before family construction. Cuts originating only at local eligibility transitions are used for the fine partition and uncertainty masks. The one-to-one correspondence and exact-support connectivity checks apply to the resulting coarse blocks.
+
 ## Compact ancestry and exports
 
 Both ancestry modes use immediate reconciliation links. Explicit checkpoints also carry projected extant occurrences. Compact checkpoints retain an empty internal leaf occurrence table and reconstruct only the queried ancestry or the requested export. Finalized block IDs work with `query-descendants`.
@@ -18,4 +20,4 @@ The finalized `downward/` package contains split lineage and breakpoint events p
 
 ## Checkpoint identity
 
-The upward schema is 0.13.0. The finalized schema and policy are both version 6. Local support changes seed fine cuts in block-aware mode, and each piece is classified from its clipped spatial evidence. The lineage keeps the coarse block identity. The separate coarse alphabet is built from eligible exact links with one-to-one and connectivity checks. Masks mark excluded intervals without turning them into new coarse blocks. Resume validates the upward inputs and finalized outputs.
+The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Resume validates the upward inputs and finalized outputs.

@@ -100,13 +100,48 @@ def test_unknown_copy_target_reuse_is_localized_to_the_shared_target_interval():
     assert {pair[4] for pair in occurrence_pairs(result)} == {*range(5), *range(15, 20)}
 
 
-def test_order_reversal_is_local_to_the_implicated_projections():
+@pytest.mark.parametrize("changed", ["none", "first_inherited", "second_inherited", "other_copy"])
+def test_order_reversal_is_local_to_the_implicated_projections(changed):
     left = [edge("A", "a", "P", lo, lo + 10, p0)
             for lo, p0 in zip((0, 10, 20, 30), (0, 20, 10, 30), strict=True)]
-    result = reconcile_tracks(left, [edge("B", "b", "P", 0, 40, 0)])
-    assert [(i.start, i.end, i.kind) for i in result.projection_issues] == [(10, 30, "order_reversal")]
-    assert {a.classification for a in result.atomic_intervals if a.parent_start in (0, 30)} == {"shared_consistent"}
-    assert {a.classification for a in result.atomic_intervals if a.parent_start in (10, 20)} == {"order_conflict"}
+    masked_start = None
+    if changed.endswith("_inherited"):
+        index = 1 if changed == "first_inherited" else 2
+        left[index] = replace(
+            left[index], copy_id="", projection_copy_id="1", status="ambiguous", hypothesis_id="inherited",
+            inherited_barrier_status="ambiguous", raw_mapping_outcome="unique",
+        )
+        masked_start = left[index].parent_start
+    if changed == "other_copy":
+        left[1] = replace(left[1], copy_id="2", projection_copy_id="1")
+
+    right = [edge("B", "b", "P", 0, 40, 0)]
+    result = reconcile_tracks(left, right)
+    divided = reconcile_tracks(
+        normalize_edge_runs([p for run in reversed(left) for p in subdivide(run, 10)]), right,
+    )
+    assert result.projection_issues == divided.projection_issues
+    assert result.projection_segments == divided.projection_segments
+    expected = {(10, 30, "1", "order_reversal")}
+    if masked_start is not None:
+        expected = {
+            (start, start + 10, "" if start == masked_start else "1", "order_reversal")
+            for start in (10, 20)
+        }
+    if changed == "other_copy":
+        expected = set()
+    assert {(i.start, i.end, i.copy_id, i.kind) for i in result.projection_issues} == expected
+    classifications = {(a.parent_start, a.parent_end): a.classification for a in result.atomic_intervals}
+    assert classifications[0, 10] == classifications[30, 40] == "shared_consistent"
+    for start in (10, 20):
+        assert classifications[start, start + 10] == (
+            "shared_consistent" if changed == "other_copy"
+            else "complex" if start == masked_start else "order_conflict"
+        )
+    clipped = apply_placement_conflicts(left, index_issues(result.projection_issues))
+    assert Counter(pair for run in clipped for pair in run_pairs(run)) == Counter(
+        pair for run in left for pair in run_pairs(run)
+    )
 
 
 @pytest.mark.parametrize("kind", ["target_reuse", "competing_placement"])

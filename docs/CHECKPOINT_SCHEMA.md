@@ -1,6 +1,6 @@
 # Checkpoint Schema
 
-The current upward schema is 0.13.0 and the current finalized schema is 6. Replay earlier runs from their saved inputs in a new output directory. See [reconciliation outputs](RECONCILIATION.md) for the finalized tables.
+The current upward schema is 0.14.0 and the current finalized schema is 7. Replay earlier runs from their saved inputs in a new output directory. See [reconciliation outputs](RECONCILIATION.md) for the finalized tables.
 
 Each completed node package is written under `nodes/<node_id>/`:
 
@@ -89,6 +89,6 @@ continues to summarize the exact local evidence per input occurrence.
 
 ## Finalized outputs
 
-Upward schema 0.13.0 records the reconciliation semantics, gap policy, and each saved input identity, including edge shards. Block-aware nodes store structural `projection_segments.tsv` independently of `projection_issues.tsv` and `local_evidence.tsv`. The edge tables retain exact component provenance, including the original saved block ID when the current block ID differs. Both ancestry modes store immediate component links in `ancestry_links.tsv`. Internal compact `leaf_occurrences.tsv` tables have headers only.
+Upward schema 0.14.0 records the reconciliation semantics, gap policy, and each saved input identity, including edge shards. Block-aware nodes store structural `projection_segments.tsv` independently of `projection_issues.tsv` and `local_evidence.tsv`. Order witnesses follow established structural copy identity and are stored with the effective copy label for each affected interval. The edge tables retain exact component provenance, including the original saved block ID when the current block ID differs. Both ancestry modes store immediate component links in `ancestry_links.tsv`. Internal compact `leaf_occurrences.tsv` tables have headers only.
 
-The `downward/` package uses schema and policy 6. It stores separate coarse block and family identities, fine pieces and links, and explicit uncertainty masks for block-aware runs. Boundary closure and fine links continue to use exact eligibility transitions. Resume validates the upward inputs and all finalized outputs. See [boundary refinement](DOWNWARD_REFINEMENT.md).
+The `downward/` package uses schema and policy 7. It stores separate coarse block and family identities, fine pieces and links, and explicit uncertainty masks for block-aware runs. Boundary closure tracks structural and eligibility origins so each finalized partition uses the appropriate cuts. The coarse block table retains upward block IDs, and the fine piece table records coarse block membership. Resume validates the upward inputs and all finalized outputs. See [boundary refinement](DOWNWARD_REFINEMENT.md).

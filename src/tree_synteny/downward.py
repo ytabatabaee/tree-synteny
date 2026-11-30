@@ -24,15 +24,15 @@ from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import index_issues
 from .utils import accepted_mapping, project_interval, sha256_file
 
-DOWNWARD_SCHEMA_VERSION = "6"
-DOWNWARD_POLICY_VERSION = "6"
+DOWNWARD_SCHEMA_VERSION = "7"
+DOWNWARD_POLICY_VERSION = "7"
 
 
 def downward_identity():
     return {
         "schema_version": DOWNWARD_SCHEMA_VERSION,
         "policy_version": DOWNWARD_POLICY_VERSION,
-        "upward_policy": "local-eligibility-closure-v5",
+        "upward_policy": "structural-and-eligibility-closure-v6",
     }
 
 
@@ -413,6 +413,26 @@ def close_boundary_partitions(packages, edges, *, with_origins=False, eligibilit
     return (cuts, origins) if with_origins else cuts
 
 
+def _structural_cuts(packages, cuts, origins):
+    """Keep cuts reachable from an upward block endpoint."""
+    endpoints = {
+        (node, block.block_id, block.chrom, point)
+        for node, package in packages.items()
+        for block in package.blocks
+        for point in (block.start, block.end)
+    }
+    return {
+        node: {
+            block.block_id: {
+                point for point in cuts[node][block.block_id]
+                if not endpoints.isdisjoint(origins[(node, block.chrom), point])
+            }
+            for block in package.blocks if block.block_id in cuts[node]
+        }
+        for node, package in packages.items()
+    }
+
+
 def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
     """Read upward checkpoints; atomically write an independent downward tree.
 
@@ -497,6 +517,13 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
     cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True, eligibility_cuts=seeds)
     refinements = {node: refine_blocks(package.blocks, cuts[node], local_evidence=evidence.get(node))
                    for node, package in packages.items()}
+    coarse_refinements = None
+    if block_aware:
+        structural = _structural_cuts(packages, cuts, cut_origins)
+        coarse_refinements = {
+            node: refine_blocks(package.blocks, structural[node], local_evidence=evidence[node])
+            for node, package in packages.items()
+        }
     events_by_child = {}
     for (parent, child), runs in edges.items():
         package, pieces = packages[parent], refinements[parent][0]
@@ -536,8 +563,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
             writers[f"nodes/{child}/parent_edge_runs.tsv"] = lambda p, rows=clipped: write_edge_mapping_runs(p, rows)
     minimum = packages[plan.root.node_id].manifest.get("parameters", {}).get("min_block_length", 1)
     writers.update(family_writers(
-        packages, refinements, edges, node_order, minimum,
-        block_aware=block_aware,
+        packages, refinements, edges, node_order, minimum, coarse_refinements=coarse_refinements,
     ))
 
     writers["statistics.json"] = lambda p: p.write_text(

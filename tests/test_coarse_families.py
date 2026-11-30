@@ -23,6 +23,72 @@ def paired_coverage(runs):
     return {key: count for key, count in endpoints.items() if count}
 
 
+@pytest.mark.parametrize("layout", ["forward", "reverse", "two_copies"])
+def test_coarse_families_apply_one_to_one_after_structural_closure(tmp_path, layout):
+    tree, node_map = tmp_path / "tree.nwk", tmp_path / "nodes.tsv"
+    tree.write_text("(A,B)P;\n")
+    node_map.write_text("A\tA\nB\tB\nP\tP\n")
+    seeds = tmp_path / "seeds"
+    seeds.mkdir()
+    b_end = 50 if layout == "two_copies" else 100
+    (seeds / "leaf_blocks.tsv").write_text(
+        "leaf\tblock_id\tchrom\tstart\tend\tstrand\tcopy_id\tstatus\tsource\n"
+        "A\ta1\tq\t0\t50\t+\t1\tunique\tfixture\n"
+        "A\ta2\tq\t50\t100\t+\t1\tunique\tfixture\n"
+        f"B\tb\tq\t0\t{b_end}\t+\t1\tunique\tfixture\n"
+    )
+    mappings = {
+        "A": [edge("A", "a1", "P", 0, 50, 0), edge("A", "a2", "P", 50, 100, 50)],
+        "B": [edge("B", "b", "P", 0, b_end, 0, strand="-" if layout == "reverse" else "+")],
+    }
+    if layout == "two_copies":
+        mappings["B"].append(edge("B", "b", "P", 0, b_end, 50, copy="2"))
+    descriptors = []
+    for child, runs in mappings.items():
+        path = tmp_path / f"{child}.tsv"
+        write_edge_mapping_runs(path, runs)
+        descriptors.append({"child": child, "parent": "P", "format": "edge-tsv", "path": path.name})
+    manifest = tmp_path / "edges.json"
+    manifest.write_text(json.dumps({"edges": descriptors}))
+    output = tmp_path / "run"
+    run_tree(tree_path=tree, node_map_path=node_map, leaf_blocks=seeds, output_dir=output,
+             config=RunTreeConfig(backend="saved", saved_edges=str(manifest), reconciliation_policy="block-aware"))
+
+    upward_b, = read_node_blocks(output / "nodes/B/blocks.tsv")
+    assert (upward_b.block_id, upward_b.start, upward_b.end) == ("b", 0, b_end)
+    final = output / "downward"
+    alphabet = rows(final / "coarse_families.tsv")
+    coarse = rows(final / "coarse_blocks.tsv")
+    support = rows(final / "edge_support.tsv")
+    for child, original in mappings.items():
+        finalized = read_edge_mapping_runs(final / "nodes" / child / "parent_edge_runs.tsv")
+        assert paired_coverage(finalized) == paired_coverage(original)
+
+    if layout == "two_copies":
+        assert sorted((r["anchor_nodes"], r["coarse_blocks"]) for r in alphabet) == [
+            ("B", "1"), ("P", "2"), ("P", "2"),
+        ]
+        b_links = [r for r in support if r["child_node"] == "B"]
+        assert len(b_links) == 2
+        assert all(r["family_link"] == "yes" and r["coarse_family_link"] == "no" for r in b_links)
+        return
+
+    assert [(r["anchor_nodes"], r["anchor_span_bp"], r["coarse_blocks"]) for r in alphabet] == [
+        ("P", "50", "3"), ("P", "50", "3"),
+    ]
+    for start in (0, 50):
+        parent = next(r for r in coarse if r["node"] == "P" and int(r["start"]) == start)
+        family = [r for r in coarse if r["coarse_family_id"] == parent["coarse_family_id"]]
+        assert {r["node"]: (int(r["start"]), int(r["end"])) for r in family} == {
+            "P": (start, start + 50), "A": (start, start + 50),
+            "B": (50 - start, 100 - start) if layout == "reverse" else (start, start + 50),
+        }
+        assert next(r for r in family if r["node"] == "B")["original_block_id"] == "b"
+    assert not rows(final / "uncertainty_masks.tsv")
+    assert len(support) == 4
+    assert all(r["family_link"] == r["coarse_family_link"] == "yes" for r in support)
+
+
 @pytest.mark.parametrize("middle", ["ambiguous", "inversion", "copy"])
 def test_megabase_block_and_final_family_alphabet(tmp_path, middle):
     length = 1_000_000
@@ -101,11 +167,13 @@ def test_megabase_block_and_final_family_alphabet(tmp_path, middle):
     assert {(m["node"], int(m["start"]), int(m["end"]), m["coarse_family_id"]) for m in masks} == {
         ("N", start, end, family), ("P", start, end, family),
     }
-    fine = sorted(
-        (int(p["start"]), int(p["end"]), p["family_eligible"], p["coarse_family_id"])
-        for p in rows(finalized / "pieces.tsv") if p["node"] == "P"
-    )
-    assert fine == [(0, start, "yes", family), (start, end, "no", family), (end, length, "yes", family)]
+    fine = [p for p in rows(finalized / "pieces.tsv") if p["node"] == "P"]
+    assert {(p["coarse_block_id"], p["coarse_family_id"]) for p in fine} == {
+        (root_blocks[0]["coarse_block_id"], family),
+    }
+    assert sorted((int(p["start"]), int(p["end"]), p["family_eligible"]) for p in fine) == [
+        (0, start, "yes"), (start, end, "no"), (end, length, "yes"),
+    ]
     upper = [r for r in rows(finalized / "edge_support.tsv") if r["parent_node"] == "P"]
     assert sum(int(r["parent_end"]) - int(r["parent_start"]) for r in upper
                if r["child_node"] == "N" and r["family_link"] == "yes") == length - 15
