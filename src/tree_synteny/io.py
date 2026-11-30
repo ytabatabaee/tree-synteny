@@ -73,6 +73,7 @@ PARENT_RUN_FIELDS = PARENT_RUN_CORE_FIELDS + (
     "current_edge_barrier_reason",
     "source_block_id",
     "fragment_id",
+    "projection_copy_id",
 )
 
 NODE_BLOCK_FIELDS = (
@@ -149,6 +150,7 @@ EDGE_MAPPING_FIELDS = EDGE_MAPPING_CORE_FIELDS + (
     "current_edge_barrier_reason",
     "source_block_id",
     "fragment_id",
+    "projection_copy_id",
 )
 
 UNMAPPED_EDGE_FIELDS = (
@@ -258,6 +260,7 @@ def read_parent_runs(path: str | Path) -> list[ParentMappedRun]:
                         current_edge_barrier_reason=row.get("current_edge_barrier_reason", ""),
                         source_block_id=row.get("source_block_id", ""),
                         fragment_id=row.get("fragment_id", ""),
+                        projection_copy_id=row.get("projection_copy_id", ""),
                     )
                 )
             except (KeyError, ValueError) as exc:
@@ -408,6 +411,7 @@ def read_edge_mapping_runs(path: str | Path) -> list[EdgeMappingRun]:
                         row.get("current_edge_barrier_reason", ""),
                         row.get("source_block_id", ""),
                         row.get("fragment_id", ""),
+                        row.get("projection_copy_id", ""),
                     )
                 )
             except (KeyError, ValueError) as exc:

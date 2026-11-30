@@ -37,7 +37,7 @@ For the separate single-ancestor `build` command, use an [alignment-run TSV](../
 
 ## Spans and support
 
-Block-aware reconciliation processes each occurrence in source-coordinate order on its source sequence. A sequence change or a uniquely mapped strand change ends a projection segment. Returning to the earlier sequence or strand starts a new segment. Locally collinear portions remain eligible for support. A constant duplication conflict or unresolved hypothesis can still occupy one coarse block across many exact components. `projection_segments.tsv` records structural spans and separate segment IDs. `projection_issues.tsv` records the exact footprints of competing placements, target reuse, and implicated disjoint order reversals, using the original occurrence identities. Fine conflicts remain in `conflicts.tsv` when the surrounding block is coalesced.
+Block-aware reconciliation processes each occurrence in source-coordinate order on its source sequence. Sequence changes, inversions, order breaks, and genuine copy transitions can end a projection segment. Changes in raw or inherited mapping status remain fine evidence when the same structural placement continues. The coarse groups are carried upward with exact paired coordinates and local evidence. `projection_segments.tsv` records structural spans, and `projection_issues.tsv` records competing placements, target reuse, and order reversals using the original occurrence identities. Fine conflicts remain in `conflicts.tsv` even inside a single coarse block.
 
 Both `reconcile-node` and block-aware `run-tree` default to `--block-gap-policy inherited`. Compatible parts of the same supplied block can remain grouped across internal gaps of any length. Use `--block-gap-policy bounded --max-merge-gap 5000 --max-child-gap 5000` to refine those internal gaps using both limits in base pairs. A gap over either limit splits the track. Distinct source blocks keep their own boundaries under both settings. The legacy reconciliation policies keep their existing atomic and chaining rules.
 
@@ -49,9 +49,10 @@ Tree runs using the block-aware policy finalize automatically. `--downward-refin
 
 ## Global output
 
-- `families.tsv` groups finalized pieces by connected accepted correspondences. Clade-restricted families have an anchor below the root. The size annotation uses the largest span among the highest pieces.
-- `pieces.tsv` contains local coordinates, original block IDs, family membership, anchor status, and each piece's evidence-based eligibility.
-- `edge_support.tsv` gives exact child and parent coordinate pairs. The `family_link` column reflects eligibility at both finalized endpoints and the shared-support connectivity check. `unresolved.tsv` retains uncertain edge coordinates, supplied hypotheses, and placement barriers. `unmapped.tsv` records lack of mapping evidence.
+- Use `coarse_families.tsv` and `coarse_blocks.tsv` for the block-family alphabet in block-aware runs. Each coarse block is identified by its node and upward block ID. Coarse family IDs stay stable across fine cuts when structural membership stays the same. Only one-to-one coarse correspondences on each tree edge with connected eligible exact support contribute to a coarse family.
+- `uncertainty_masks.tsv` records the excluded intervals within each coarse block. A coarse family can contain several eligible flanks separated by a mask. Coordinate correspondence remains limited to exact accepted links.
+- `families.tsv` and `pieces.tsv` describe fine family membership and eligibility. In block-aware runs, each piece also points to its coarse family ID. Clade-restricted families have an anchor below the root.
+- `edge_support.tsv` gives exact child and parent coordinate pairs. `family_link` records fine eligibility and connectivity, and `coarse_family_link` marks exact rows admitted to a coarse family correspondence. `unresolved.tsv` retains uncertain edge coordinates and supplied hypotheses. `unmapped.tsv` records gaps in edge evidence.
 - `export-descendants` streams extant coordinates and strand relative to each highest family piece. An occurrence may have several exact runs. A family spanning distinct copy tracks may have more than one highest piece.
 
 A family definition reflects accepted coordinate correspondence. The output distinguishes unavailable projections from biological absence and records ambiguity for interpretation.

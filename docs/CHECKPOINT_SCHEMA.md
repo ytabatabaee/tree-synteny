@@ -1,6 +1,6 @@
 # Checkpoint Schema
 
-The current upward schema is 0.12.0 and the current finalized schema is 5. Replay earlier runs from their saved inputs in a new output directory. See [reconciliation outputs](RECONCILIATION.md) for the finalized tables.
+The current upward schema is 0.13.0 and the current finalized schema is 6. Replay earlier runs from their saved inputs in a new output directory. See [reconciliation outputs](RECONCILIATION.md) for the finalized tables.
 
 Each completed node package is written under `nodes/<node_id>/`:
 
@@ -81,14 +81,14 @@ identity. Its provenance records per-input-block PSL record counts, raw and
 normalized component counts, distinct geometric projections, source-atom
 counts, covered and uncovered bases, overlap and chromosome/orientation/order
 boundary diagnostics, raw outcome, effective status, inherited-barrier reason,
-and current-edge barrier reason. Piecewise edge and status policy version 3
-records raw geometry separately from the coarse child summary. In block-aware
-runs, local child evidence can yield several effective statuses within one
-input occurrence. Per-block effective counts summarize those exact subintervals.
-Earlier piecewise checkpoints require rebuilding.
+and current-edge barrier reason. Piecewise edge schema version 4 records an
+optional `projection_copy_id` for the structural track of a raw unique
+placement. An inherited barrier can therefore keep its empty biological
+`copy_id` without cutting the structural track. Status policy version 3
+continues to summarize the exact local evidence per input occurrence.
 
 ## Finalized outputs
 
-Upward schema 0.12.0 records the reconciliation semantics, gap policy, and each saved input identity, including edge shards. Block-aware nodes also store `projection_segments.tsv`, `projection_issues.tsv`, and `local_evidence.tsv`. The edge tables retain exact component provenance, including the original saved block ID when the current block ID differs. Both ancestry modes store immediate component links in `ancestry_links.tsv`. Internal compact `leaf_occurrences.tsv` tables have headers only.
+Upward schema 0.13.0 records the reconciliation semantics, gap policy, and each saved input identity, including edge shards. Block-aware nodes store structural `projection_segments.tsv` independently of `projection_issues.tsv` and `local_evidence.tsv`. The edge tables retain exact component provenance, including the original saved block ID when the current block ID differs. Both ancestry modes store immediate component links in `ancestry_links.tsv`. Internal compact `leaf_occurrences.tsv` tables have headers only.
 
-The `downward/` package uses schema and policy 5. Boundary closure includes spatial eligibility transitions, and family-link decisions use the finalized pieces. The manifest records every upward node checksum and the checksums for the refined pieces, family definitions, and support tables. Resume rejects changes to identity or outputs. See [boundary refinement](DOWNWARD_REFINEMENT.md).
+The `downward/` package uses schema and policy 6. It stores separate coarse block and family identities, fine pieces and links, and explicit uncertainty masks for block-aware runs. Boundary closure and fine links continue to use exact eligibility transitions. Resume validates the upward inputs and all finalized outputs. See [boundary refinement](DOWNWARD_REFINEMENT.md).

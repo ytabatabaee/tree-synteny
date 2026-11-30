@@ -12,6 +12,7 @@ from .block_inputs import PairedComponent, stable_id
 from .extract import _IntervalIndex
 from .local_evidence import family_eligible
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
+from .projection import union_intervals
 from .reconcile import ReconciledOccurrence
 from .utils import accepted_mapping
 
@@ -29,7 +30,7 @@ def _rows(path):
 
 
 def _children_share_support(candidates):
-    """Find exact interval overlap between child pieces of one coarse parent."""
+    """Check that neighbours overlap on exact bases, possibly through other neighbours."""
     children = {child for _, _, child, _ in candidates}
     if len(children) < 2:
         return True
@@ -50,6 +51,103 @@ def _children_share_support(candidates):
     return len({find(child) for child in children}) == 1
 
 
+def _components(items, links):
+    representatives = {item: item for item in items}
+
+    def find(item):
+        while representatives[item] != item:
+            representatives[item] = representatives[representatives[item]]
+            item = representatives[item]
+        return item
+
+    for a, b in links:
+        x, y = find(a), find(b)
+        if x != y:
+            representatives[max(x, y)] = min(x, y)
+    groups = defaultdict(list)
+    for key in sorted(items):
+        groups[find(key)].append(key)
+    return groups.values()
+
+
+def _coarse_tables(packages, pieces, origins, support, depths, root, min_length):
+    """Lift only unopposed, connected exact family links to structural blocks."""
+    blocks = {(node, block.block_id): block for node, package in packages.items() for block in package.blocks}
+    coarse_of = {piece: (piece[0], origin["original_block_id"]) for piece, origin in origins.items()}
+    candidates = defaultdict(list)
+    neighbours_on_edge = defaultdict(set)
+    for row in support:
+        parent = coarse_of[row["parent_node"], row["parent_piece_id"]]
+        child = coarse_of[row["child_node"], row["child_piece_id"]]
+        row.update(parent_coarse_block_id=parent[1], child_coarse_block_id=child[1], coarse_family_link="no")
+        if row["family_link"] == "yes":
+            candidates[parent, child].append(row)
+            neighbours_on_edge[parent, child[0]].add(child)
+            neighbours_on_edge[child, parent[0]].add(parent)
+
+    links = {}
+    incident = defaultdict(list)
+    for (parent, child), rows in candidates.items():
+        # Fine links can be valid even when their coarse endpoints are not
+        # equivalent, such as two separate structural groups on one edge.
+        if len(neighbours_on_edge[parent, child[0]]) != 1 or len(neighbours_on_edge[child, parent[0]]) != 1:
+            continue
+        links[parent, child] = rows
+        for row in rows:
+            incident[parent].append((row["parent_start"], row["parent_end"], child, row))
+            incident[child].append((row["child_start"], row["child_end"], parent, row))
+    disconnected = {key for key, rows in incident.items() if not _children_share_support(rows)}
+    accepted_links = [(a, b) for a, b in links if a not in disconnected and b not in disconnected]
+    for pair in accepted_links:
+        for row in links[pair]:
+            row["coarse_family_link"] = "yes"
+
+    block_metadata, families = {}, []
+    for component in _components(blocks, accepted_links):
+        family_id = stable_id("coarse-family-", [
+            (node, block_id, blocks[node, block_id].chrom, blocks[node, block_id].start,
+             blocks[node, block_id].end) for node, block_id in component
+        ])
+        depth = min(depths[node] for node, _ in component)
+        anchors = {key for key in component if depths[key[0]] == depth}
+        anchor_span = max(blocks[key].end - blocks[key].start for key in anchors)
+        families.append({
+            "coarse_family_id": family_id,
+            "scope": "root" if any(node == root for node, _ in anchors) else "clade",
+            "anchor_nodes": ",".join(sorted({node for node, _ in anchors})),
+            "coarse_blocks": len(component), "anchor_span_bp": anchor_span,
+            "passes_minimum_size": "yes" if anchor_span >= min_length else "no",
+        })
+        for key in component:
+            block_metadata[key] = {"coarse_family_id": family_id, "anchor": "yes" if key in anchors else "no"}
+
+    intervals = defaultdict(list)
+    for key, piece in pieces.items():
+        if not family_eligible(piece):
+            intervals[coarse_of[key], piece.classification, piece.mapping_status].append((piece.start, piece.end))
+    masks = []
+    for (key, classification, status), spans in sorted(intervals.items()):
+        masks.extend({
+            "coarse_family_id": block_metadata[key]["coarse_family_id"],
+            "node": key[0], "coarse_block_id": key[1], "chrom": blocks[key].chrom,
+            "start": start, "end": end, "classification": classification, "mapping_status": status,
+        } for start, end in union_intervals(spans))
+    coarse_rows = [{
+        **block_metadata[key], "node": key[0], "coarse_block_id": key[1],
+        "chrom": block.chrom, "start": block.start, "end": block.end,
+        "classification": block.classification, "mapping_status": block.mapping_status,
+    } for key, block in sorted(blocks.items())]
+    family_fields = ("coarse_family_id", "scope", "anchor_nodes", "coarse_blocks", "anchor_span_bp", "passes_minimum_size")
+    block_fields = ("coarse_family_id", "node", "coarse_block_id", "chrom", "start", "end",
+                    "classification", "mapping_status", "anchor")
+    writers = {
+        "coarse_families.tsv": lambda p: _table(p, family_fields, sorted(families, key=lambda row: row["coarse_family_id"])),
+        "coarse_blocks.tsv": lambda p: _table(p, block_fields, coarse_rows),
+        "uncertainty_masks.tsv": lambda p: _table(p, block_fields[:-1], masks),
+    }
+    return {piece: block_metadata[key]["coarse_family_id"] for piece, key in coarse_of.items()}, writers
+
+
 def family_writers(packages, refinements, edges, node_order, min_length, *, block_aware=False):
     """Build family equivalence from connected accepted correspondences."""
     pieces, origins = {}, {}
@@ -65,14 +163,6 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
             by_origin[node, origin["original_block_id"]].append(block)
             by_parent_chrom[node, block.chrom].append(block)
     indices = {key: _IntervalIndex(blocks) for key, blocks in by_parent_chrom.items()}
-    representatives = {piece: piece for piece in pieces}
-
-    def find(piece):
-        while representatives[piece] != piece:
-            representatives[piece] = representatives[representatives[piece]]
-            piece = representatives[piece]
-        return piece
-
     support, unresolved = [], []
     candidates_by_parent = defaultdict(list)
     fields = tuple(EdgeMappingRun.__dataclass_fields__)
@@ -115,22 +205,20 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
                     if family_link:
                         candidates_by_parent[a].append((exact.parent_start, exact.parent_end, b, row))
 
+    fine_links = set()
     for parent, candidates in candidates_by_parent.items():
         if block_aware and not _children_share_support(candidates):
             for _, _, _, row in candidates:
                 row["family_link"] = "no"
             continue
-        for _, _, child, _ in candidates:
-            x, y = find(parent), find(child)
-            if x != y:
-                representatives[max(x, y)] = min(x, y)
-
-    members = defaultdict(list)
-    for key in sorted(pieces):
-        members[find(key)].append(key)
+        fine_links.update((parent, child) for _, _, child, _ in candidates)
     family_rows, piece_rows = [], []
     root = node_order[0]
-    for component in members.values():
+    coarse_ids, coarse_writers = {}, {}
+    if block_aware:
+        coarse_ids, coarse_writers = _coarse_tables(packages, pieces, origins, support, depths, root, min_length)
+        support_fields += ("parent_coarse_block_id", "child_coarse_block_id", "coarse_family_link")
+    for component in _components(pieces, fine_links):
         family_id = stable_id("family-", [
             (node, piece_id, pieces[node, piece_id].chrom, pieces[node, piece_id].start,
              pieces[node, piece_id].end) for node, piece_id in component
@@ -151,7 +239,8 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
                 "chrom": block.chrom, "start": block.start, "end": block.end,
                 "mapping_status": block.mapping_status, "classification": block.classification,
                 "original_block_id": origins[node, piece_id]["original_block_id"],
-                **({"family_eligible": "yes" if family_eligible(block) else "no"} if block_aware else {}),
+                **({"family_eligible": "yes" if family_eligible(block) else "no",
+                    "coarse_family_id": coarse_ids[node, piece_id]} if block_aware else {}),
                 "anchor": "yes" if (node, piece_id) in anchors else "no",
             })
     family_rows.sort(key=lambda row: row["family_id"])
@@ -160,7 +249,7 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
     piece_fields = ("family_id", "node", "piece_id", "chrom", "start", "end", "mapping_status",
                     "classification", "original_block_id", "anchor")
     if block_aware:
-        piece_fields += ("family_eligible",)
+        piece_fields += ("family_eligible", "coarse_family_id")
 
     def missing_rows():
         for (parent, child), runs in sorted(edges.items()):
@@ -187,6 +276,7 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, bloc
                     pending = max(pending, hi)
 
     return {
+        **coarse_writers,
         "families.tsv": lambda p: _table(p, family_fields, family_rows),
         "pieces.tsv": lambda p: _table(p, piece_fields, piece_rows),
         "edge_support.tsv": lambda p: _table(p, support_fields, support),

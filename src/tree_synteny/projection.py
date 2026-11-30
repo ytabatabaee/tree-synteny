@@ -150,9 +150,14 @@ def analyze_projections(records, config):
     for run in records:
         identity = source_identity(run)
         originals[source_occurrence(run)].append(run)
-        state = (run.status, run.inherited_barrier_status, run.current_edge_barrier_status)
-        placements[identity, run.child_block_id, run.chrom, run.hypothesis_id,
-                   run.synteny_chain_id, state].append(run)
+        # Local barriers and status-derived hypotheses annotate the placement.
+        # A known structural copy already distinguishes the track; hypotheses
+        # distinguish placements whose copy correspondence remains unknown.
+        copy = run.copy_id or run.projection_copy_id
+        structural_identity = (*identity[:3], copy, identity[4])
+        hypothesis = "" if copy else run.hypothesis_id
+        placements[structural_identity, run.child_block_id, run.chrom, hypothesis,
+                   run.synteny_chain_id].append(run)
 
     conflicts = defaultdict(list)
     occupied = {}
@@ -163,13 +168,16 @@ def analyze_projections(records, config):
         geometry_by_copy = {copy: _canonical_geometry(track, copy) for copy, track in by_copy.items()}
         geometry = sorted(g for track in geometry_by_copy.values() for g in track)
         identities = {copy: (node, block, occurrence, copy, species) for copy in by_copy}
-        for copy, track in geometry_by_copy.items():
+        for copy in by_copy.keys() | {r.projection_copy_id for r in runs if r.projection_copy_id}:
             # Occupancy can interrupt a compatible track without assigning
             # the intervening observation to an established copy.
-            compatible = sorted(track + geometry_by_copy.get("", [])) if copy else geometry
+            compatible = sorted(geometry_by_copy.get(copy, []) + geometry_by_copy.get("", [])) if copy else geometry
             for chrom, intervals in groupby(compatible, key=attrgetter("child_chrom")):
                 union = union_intervals((g.start, g.end) for g in intervals)
-                occupied[identities[copy], chrom] = ([lo for lo, _ in union], [hi for _, hi in union])
+                occupied[(node, block, occurrence, copy, species), chrom] = (
+                    [lo for lo, _ in union], [hi for _, hi in union],
+                )
+        for copy, track in geometry_by_copy.items():
             for _, stretch in groupby(track, key=lambda g: (g.child_chrom, *g.direction)):
                 for g in _reversed_order(list(stretch)):
                     conflicts[identities[copy], g.parent_chrom, "order_reversal"].append((g.parent_start, g.parent_end))
@@ -183,7 +191,7 @@ def analyze_projections(records, config):
     segments = []
     bounded = config.block_gap_policy == "bounded"
     for key, runs in sorted(placements.items()):
-        identity, block_id, child_chrom, hypothesis, _, _ = key
+        identity, block_id, child_chrom, hypothesis, _ = key
         starts, ends = occupied[identity, child_chrom]
         geometry = _canonical_geometry(runs, identity[3])
         first = geometry[0]

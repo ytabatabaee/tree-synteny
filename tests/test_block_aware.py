@@ -191,7 +191,7 @@ def test_stable_topology_is_invariant_to_component_subdivision(kind, strand):
 
 @pytest.mark.parametrize("change", [
     "child_chromosome", "parent_chromosome", "orientation", "order", "block", "occurrence",
-    "copy", "hypothesis", "inherited_state", "track_entry_exit",
+    "copy", "hypothesis", "track_entry_exit",
 ])
 def test_structural_changes_survive_subdivision(change):
     first = edge("A", "a", "P", 100, 150, 0)
@@ -206,7 +206,6 @@ def test_structural_changes_survive_subdivision(change):
         "occurrence": {"child_occurrence_id": "other-occurrence"},
         "copy": {"copy_id": "2"},
         "hypothesis": {"hypothesis_id": "h2", "status": "ambiguous", "copy_id": ""},
-        "inherited_state": {"inherited_barrier_status": "duplicated", "status": "duplicated"},
         "track_entry_exit": {},
     }
     second = replace(second, **changes[change])
@@ -228,6 +227,17 @@ def test_structural_changes_survive_subdivision(change):
     for result in (coarse, fine):
         assert [(b.parent_chrom, b.parent_start, b.parent_end) for b in result.blocks] == expected
     assert occurrence_pairs(coarse) == occurrence_pairs(fine)
+
+
+def test_inherited_status_does_not_create_a_projection_segment():
+    first = edge("A", "a", "P", 0, 50, 0)
+    second = replace(edge("A", "a", "P", 50, 100, 50),
+                     inherited_barrier_status="duplicated", status="duplicated")
+    result = reconcile_tracks([first, second], [edge("B", "b", "P", 0, 100, 0)])
+    assert len(result.blocks) == 1
+    assert [(a.parent_start, a.parent_end, a.classification) for a in result.atomic_intervals] == [
+        (0, 50, "shared_consistent"), (50, 100, "duplication_conflict"),
+    ]
 
 
 def test_implicit_alternative_identity_does_not_follow_component_endpoints():

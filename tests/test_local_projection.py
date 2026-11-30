@@ -316,6 +316,8 @@ def test_runner_localizes_piecewise_inheritance_before_status_and_hypotheses(tmp
             ) == expected_pairs
         accepted = [(r.child_start, r.child_end) for r in edge_runs if accepted_mapping(r)]
         assert accepted == ([] if native_conflict else [(0, 10), (20, 30)])
+        if not native_conflict:
+            assert [(b.start, b.end) for b in read_node_blocks(out / "nodes/P/blocks.tsv")] == [(0, 30)]
         eligible_support = [r for r in rows(out / "downward/edge_support.tsv")
                             if r["child_node"] == "N" and r["family_link"] == "yes"]
         assert sum(int(r["child_end"]) - int(r["child_start"]) for r in eligible_support) == (
@@ -333,6 +335,8 @@ def test_runner_localizes_piecewise_inheritance_before_status_and_hypotheses(tmp
                 assert [(row.child_start, row.child_end, row.status) for row in edge_runs] == [
                     (0, 10, "unique"), (10, 20, "ambiguous"), (20, 30, "unique"),
                 ]
+                assert {row.projection_copy_id for row in edge_runs} == {"1"}
+                assert [row.copy_id for row in edge_runs] == ["1", "", "1"]
             provenance = json.loads((out / "nodes/P/left_psl_provenance.json").read_text())
             primary = next(s for s in provenance["block_states"] if s["child_block_id"] == child.block_id)
             assert primary["raw_mapping_outcome"] == ("ambiguous" if native_conflict else "unique")

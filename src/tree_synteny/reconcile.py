@@ -35,7 +35,7 @@ CLASSIFICATIONS = (
 
 COPY_ID_SCOPES = ("local", "global")
 BLOCK_GAP_POLICIES = ("inherited", "bounded")
-BLOCK_AWARE_SEMANTICS = "local-projection-segments-v4"
+BLOCK_AWARE_SEMANTICS = "structural-projection-segments-v5"
 CONFLICT_REASONS = {
     "orientation_conflict": "unresolved_orientation_conflict",
     "order_conflict": "unresolved_order_conflict",

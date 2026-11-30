@@ -97,6 +97,7 @@ class ParentMappedRun:
     current_edge_barrier_reason: str = ""
     source_block_id: str = ""
     fragment_id: str = ""
+    projection_copy_id: str = ""
 
     def __post_init__(self) -> None:
         if self.synteny_chain_id and self.copy_id:
@@ -264,6 +265,7 @@ class EdgeMappingRun:
     current_edge_barrier_reason: str = ""
     source_block_id: str = ""
     fragment_id: str = ""
+    projection_copy_id: str = ""
 
     def __post_init__(self) -> None:
         if self.synteny_chain_id and self.copy_id:
@@ -310,6 +312,7 @@ class EdgeMappingRun:
             current_edge_barrier_reason=self.current_edge_barrier_reason,
             source_block_id=self.source_block_id,
             fragment_id=self.fragment_id,
+            projection_copy_id=self.projection_copy_id,
         )
 
 

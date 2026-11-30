@@ -168,7 +168,7 @@ class HalPslConservativeExtractor(HalEdgeExtractor):
 
 
 PIECEWISE_BACKEND = "hal-psl-piecewise"
-PIECEWISE_SCHEMA_VERSION = "3"
+PIECEWISE_SCHEMA_VERSION = "4"
 PIECEWISE_STATUS_POLICY_VERSION = "3"
 
 
@@ -358,6 +358,7 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                         block_runs.append(replace(
                             piece, status=status, copy_id="1" if status == "unique" else "",
                             hypothesis_id=f"PSLP_{digest}" if hypothesis_status == "ambiguous" else "",
+                            projection_copy_id="1" if local_evidence is not None and raw_status == "unique" else "",
                         ))
                 if local_evidence is not None:
                     inherited = effective_status(*(run.inherited_barrier_status for run in block_runs))

@@ -404,6 +404,11 @@ class FakeEdgeExtractor:
                             row.get("inherited_barrier_reason", ""),
                             row.get("synteny_chain_id", ""),
                             row.get("component_id", ""),
+                            current_edge_barrier_status=row.get("current_edge_barrier_status", ""),
+                            current_edge_barrier_reason=row.get("current_edge_barrier_reason", ""),
+                            source_block_id=row.get("source_block_id", ""),
+                            fragment_id=row.get("fragment_id", ""),
+                            projection_copy_id=row.get("projection_copy_id", ""),
                         )
                     )
                 except ValueError as exc:
