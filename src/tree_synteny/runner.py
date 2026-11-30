@@ -97,8 +97,8 @@ class RunTreeConfig:
     dry_run: bool = False
     backend: str = "fake"
     leaf_init: str = "supplied"
-    hal_synteny_min_block_size: int = 50
-    hal_synteny_max_anchor_distance: int = 1000
+    hal_synteny_min_block_size: int | None = 50
+    hal_synteny_max_anchor_distance: int | None = 1000
     close_unmerged_threshold: int = 1000
     fake_mappings: str | None = None
     saved_edges: str | None = None
@@ -240,111 +240,8 @@ def run_tree(
             step.hal_genome, right_package.blocks, block_aware=for_block_aware,
         )
         profile_stages["native_edge_extraction"] += time.perf_counter() - stage_start
-        if for_block_aware:
-            if config.backend in {"saved", "fake"}:
-                left_result = _inherit_saved_evidence(left_package, left_result)
-                right_result = _inherit_saved_evidence(right_package, right_result)
-        else:
-            from .block_inputs import namespace_hypothesis
-
-            left_result = replace(left_result, runs=tuple(map(namespace_hypothesis, left_result.runs)))
-            right_result = replace(right_result, runs=tuple(map(namespace_hypothesis, right_result.runs)))
-        left_runs = [run.to_parent_mapped_run() for run in left_result.runs]
-        right_runs = [run.to_parent_mapped_run() for run in right_result.runs]
-        stage_start = time.perf_counter()
-        result = reconcile_node(
-            left_runs,
-            right_runs,
-            parent_node=step.node_id,
-            left_node=step.left_child,
-            right_node=step.right_child,
-            config=ReconcileConfig(
-                min_block_length=config.min_block_length,
-                boundary_tolerance=config.boundary_tolerance,
-                max_merge_gap=config.max_merge_gap,
-                max_child_gap=config.max_child_gap,
-                gap_tolerant=config.gap_tolerant,
-                copy_id_scope=config.copy_id_scope,
-                preserve_atomic_boundaries=config.reconciliation_policy == "common-refinement",
-                segment_chaining=config.reconciliation_policy == "segment-chaining",
-                anchor_chaining=config.reconciliation_policy == "anchor-chaining",
-                block_aware=config.reconciliation_policy == "block-aware",
-                block_gap_policy=config.block_gap_policy,
-                guide_tree_id=plan.tree_sha256,
-            ),
-            profile=profile_stages if config.profile else None,
-        )
-        profile_stages["reconciliation_total"] += time.perf_counter() - stage_start
-        node_blocks = tuple(
-            NodeBlock(
-                block.block_id,
-                step.node_id,
-                block.parent_chrom,
-                block.parent_start,
-                block.parent_end,
-                block.classification,
-                block.mapping_quality,
-            )
-            for block in result.blocks
-        )
-        node_occurrences = tuple(
-            NodeBlockOccurrence(
-                occurrence.block_id,
-                step.node_id,
-                occurrence.anc_chrom,
-                occurrence.anc_start,
-                occurrence.anc_end,
-                occurrence.occurrence_id,
-                occurrence.copy_id,
-                occurrence.status,
-                occurrence.child_block_id,
-            )
-            for occurrence in result.occurrences
-        )
-        stage_start = time.perf_counter()
-        leaf_occurrences = () if config.compact_ancestry else tuple(
-            _propagate_leaf_occurrences(result.occurrences, left_package, right_package)
-        )
-        profile_stages["leaf_occurrence_propagation"] += time.perf_counter() - stage_start
-        manifest = _manifest(
-            step,
-            plan,
-            config,
-            left_package,
-            right_package,
-            left_result.runs,
-            right_result.runs,
-            left_result.unmapped,
-            right_result.unmapped,
-            left_result.tool_versions | right_result.tool_versions,
-            result,
-            identity,
-        )
-        manifest["warnings"] = sorted(set(manifest["warnings"]) | set(left_result.warnings) | set(right_result.warnings))
-        manifest["edge_extractions"] = {
-            side: {"backend": extraction.backend, "commands": extraction.commands,
-                   "tool_versions": extraction.tool_versions, "warnings": extraction.warnings}
-            for side, extraction in (("left", left_result), ("right", right_result))
-        }
-        _update_node_statistics(result, left_package, right_package, left_result, right_result, leaf_occurrences)
-        stage_start = time.perf_counter()
-        _write_internal_checkpoint(
-            node_path,
-            node_blocks,
-            node_occurrences,
-            leaf_occurrences,
-            result,
-            left_result.runs,
-            right_result.runs,
-            left_result.unmapped,
-            right_result.unmapped,
-            manifest,
-            config.close_unmerged_threshold,
-            tuple((f"{side}_{name}", content) for side, extraction in (("left", left_result), ("right", right_result))
-                  for name, content in extraction.artifacts),
-            compact_ancestry=config.compact_ancestry,
-        )
-        profile_stages["checkpoint_serialization"] += time.perf_counter() - stage_start
+        _reconcile_checkpoint(step, plan, config, identity, node_path, left_package, right_package,
+                              left_result, right_result, profile_stages)
         packages[step.node_id] = load_package(node_path, step.node_id, step.hal_genome)
         recomputed.append(step.node_id)
     _write_json_atomic(
@@ -380,6 +277,116 @@ def run_tree(
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(profile_path, profile)
     return plan_payload
+
+
+def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package, right_package,
+                          left_result, right_result, profile_stages):
+    for_block_aware = config.reconciliation_policy == "block-aware"
+    if for_block_aware:
+        if config.backend in {"saved", "fake"}:
+            left_result = _inherit_saved_evidence(left_package, left_result)
+            right_result = _inherit_saved_evidence(right_package, right_result)
+    else:
+        from .block_inputs import namespace_hypothesis
+
+        left_result = replace(left_result, runs=tuple(map(namespace_hypothesis, left_result.runs)))
+        right_result = replace(right_result, runs=tuple(map(namespace_hypothesis, right_result.runs)))
+    left_runs = [run.to_parent_mapped_run() for run in left_result.runs]
+    right_runs = [run.to_parent_mapped_run() for run in right_result.runs]
+    stage_start = time.perf_counter()
+    result = reconcile_node(
+        left_runs,
+        right_runs,
+        parent_node=step.node_id,
+        left_node=step.left_child,
+        right_node=step.right_child,
+        config=ReconcileConfig(
+            min_block_length=config.min_block_length,
+            boundary_tolerance=config.boundary_tolerance,
+            max_merge_gap=config.max_merge_gap,
+            max_child_gap=config.max_child_gap,
+            gap_tolerant=config.gap_tolerant,
+            copy_id_scope=config.copy_id_scope,
+            preserve_atomic_boundaries=config.reconciliation_policy == "common-refinement",
+            segment_chaining=config.reconciliation_policy == "segment-chaining",
+            anchor_chaining=config.reconciliation_policy == "anchor-chaining",
+            block_aware=config.reconciliation_policy == "block-aware",
+            block_gap_policy=config.block_gap_policy,
+            guide_tree_id=plan.tree_sha256,
+        ),
+        profile=profile_stages if config.profile else None,
+    )
+    profile_stages["reconciliation_total"] += time.perf_counter() - stage_start
+    node_blocks = tuple(
+        NodeBlock(
+            block.block_id,
+            step.node_id,
+            block.parent_chrom,
+            block.parent_start,
+            block.parent_end,
+            block.classification,
+            block.mapping_quality,
+        )
+        for block in result.blocks
+    )
+    node_occurrences = tuple(
+        NodeBlockOccurrence(
+            occurrence.block_id,
+            step.node_id,
+            occurrence.anc_chrom,
+            occurrence.anc_start,
+            occurrence.anc_end,
+            occurrence.occurrence_id,
+            occurrence.copy_id,
+            occurrence.status,
+            occurrence.child_block_id,
+        )
+        for occurrence in result.occurrences
+    )
+    stage_start = time.perf_counter()
+    leaf_occurrences = () if config.compact_ancestry else tuple(
+        _propagate_leaf_occurrences(result.occurrences, left_package, right_package)
+    )
+    profile_stages["leaf_occurrence_propagation"] += time.perf_counter() - stage_start
+    manifest = _manifest(
+        step,
+        plan,
+        config,
+        left_package,
+        right_package,
+        left_result.runs,
+        right_result.runs,
+        left_result.unmapped,
+        right_result.unmapped,
+        left_result.tool_versions | right_result.tool_versions,
+        result,
+        identity,
+    )
+    manifest["warnings"] = sorted(set(manifest["warnings"]) | set(left_result.warnings) | set(right_result.warnings))
+    manifest["edge_extractions"] = {
+        side: {"backend": extraction.backend, "commands": extraction.commands,
+               "tool_versions": extraction.tool_versions, "warnings": extraction.warnings}
+        for side, extraction in (("left", left_result), ("right", right_result))
+    }
+    _update_node_statistics(result, left_package, right_package, left_result, right_result, leaf_occurrences)
+    stage_start = time.perf_counter()
+    _write_internal_checkpoint(
+        node_path,
+        node_blocks,
+        node_occurrences,
+        leaf_occurrences,
+        result,
+        left_result.runs,
+        right_result.runs,
+        left_result.unmapped,
+        right_result.unmapped,
+        manifest,
+        config.close_unmerged_threshold,
+        tuple((f"{side}_{name}", content) for side, extraction in (("left", left_result), ("right", right_result))
+              for name, content in extraction.artifacts),
+        compact_ancestry=config.compact_ancestry,
+    )
+    profile_stages["checkpoint_serialization"] += time.perf_counter() - stage_start
 
 
 def _peak_rss_bytes() -> int:

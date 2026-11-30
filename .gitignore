@@ -11,6 +11,11 @@ tests/fixtures/tiny_hal/build/
 tiny-hal-output/
 hal-ci-output/
 
+# Local HAL input files and cached data
+*.hal
+*.hal.gz
+/data/cache/
+
 # Local tooling and IDE metadata
 .tools/
 .idea/

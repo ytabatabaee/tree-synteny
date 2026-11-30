@@ -46,18 +46,18 @@ class HalSyntenyLeafResult:
 
 def build_halsynteny_command(
     executable: str, hal_path: str | Path, output: str | Path, query_genome: str,
-    target_genome: str, min_block_size: int, max_anchor_distance: int,
+    target_genome: str, min_block_size: int | None, max_anchor_distance: int | None,
     help_text: str = "",
 ) -> tuple[str, ...]:
     """Build the official halSynteny CLI command in one isolated function."""
     flags = set(help_text.split())
     command = [executable, str(hal_path), str(output), "--queryGenome", query_genome,
                "--targetGenome", target_genome]
-    if help_text and "--minBlockSize" not in flags:
-        raise ExtractionError("installed halSynteny does not advertise --minBlockSize")
-    if help_text and "--maxAnchorDistance" not in flags:
-        raise ExtractionError("installed halSynteny does not advertise --maxAnchorDistance")
-    command.extend(["--minBlockSize", str(min_block_size), "--maxAnchorDistance", str(max_anchor_distance)])
+    for flag, value in (("--minBlockSize", min_block_size), ("--maxAnchorDistance", max_anchor_distance)):
+        if value is not None:
+            if help_text and flag not in flags:
+                raise ExtractionError(f"installed halSynteny does not advertise {flag}")
+            command.extend([flag, str(value)])
     return tuple(command)
 
 
@@ -648,6 +648,7 @@ class HalEdgeExtractor:
         *,
         hal_liftover: str | None = None,
         hal_stats: str | None = None,
+        hal_checksum: str | None = None,
     ) -> None:
         self.hal_path = Path(hal_path)
         if not self.hal_path.is_file():
@@ -658,7 +659,7 @@ class HalEdgeExtractor:
             raise ExtractionError("missing HAL tool: halLiftover is not on PATH")
         if not self.hal_stats:
             raise ExtractionError("missing HAL tool: halStats is not on PATH")
-        self.hal_checksum = sha256_file(self.hal_path)
+        self.hal_checksum = hal_checksum if hal_checksum is not None else sha256_file(self.hal_path)
 
     def extract(
         self,

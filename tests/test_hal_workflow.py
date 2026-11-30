@@ -1,0 +1,123 @@
+"""Exercise the workflow dependencies and exact root-anchored export."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
+
+import pytest
+
+from tree_synteny import workflow
+from tree_synteny.final_blocks import _rows, _table, export_final_blocks
+from tree_synteny.tree import build_traversal_plan
+from tree_synteny.workflow_config import Resource, Slurm
+
+
+def make_plan(tmp_path):
+    tree, mapping = tmp_path / "tree.nwk", tmp_path / "nodes.tsv"
+    tree.write_text("((A:1,B:1)inner:1,C:1)root;\n")
+    mapping.write_text("".join(f"{node}\t{node}\n" for node in ("A", "B", "C", "inner", "root")))
+    return build_traversal_plan(tree, mapping)
+
+
+def test_terminal_and_ancestral_dependencies(tmp_path):
+    plan = make_plan(tmp_path)
+    native = {task.key: task.depends for task in workflow.task_graph(plan, "halsynteny")}
+    assert native == {
+        "terminal-A": (), "terminal-B": (), "terminal-C": (),
+        "reconcile-inner": ("terminal-A", "terminal-B"),
+        "project-inner": ("reconcile-inner",),
+        "reconcile-root": ("project-inner", "terminal-C"), "finalize-root": ("reconcile-root",),
+    }
+    chain = {task.key: task.depends for task in workflow.task_graph(plan, "chain-net")}
+    assert chain["terminal-A"] == ("sequence-A", "sequence-inner")
+    assert chain["terminal-B"] == ("sequence-B", "sequence-inner")
+    assert chain["sequence-inner"] == ()
+    assert chain["project-inner"] == ("reconcile-inner",)
+
+
+def test_local_starts_independent_jobs_and_waits_for_dependencies(tmp_path, monkeypatch):
+    tasks = workflow.task_graph(make_plan(tmp_path), "halsynteny")
+    dependencies = {task.key: set(task.depends) for task in tasks}
+    finished = set()
+    barrier, lock = Barrier(2), Lock()
+
+    def worker(_output, key):
+        if key in {"terminal-A", "terminal-B"}:
+            barrier.wait(timeout=5)
+        with lock:
+            assert dependencies[key] <= finished
+            finished.add(key)
+
+    monkeypatch.setattr(workflow, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(workflow, "run_task", worker)
+    workflow.run_local(tmp_path, tasks, 2)
+    assert finished == dependencies.keys()
+
+    def failing_worker(_output, key):
+        assert key != "reconcile-inner"
+        if key == "terminal-A":
+            raise RuntimeError("intentional failure")
+
+    monkeypatch.setattr(workflow, "run_task", failing_worker)
+    with pytest.raises(workflow.CheckpointError, match="terminal-A failed"):
+        workflow.run_local(tmp_path, tasks, 2)
+
+
+def test_slurm_passes_afterok_and_stage_overrides(tmp_path, monkeypatch):
+    tasks = workflow.task_graph(make_plan(tmp_path), "halsynteny")
+    invocations = {}
+
+    def submit(cmd, **_):
+        from subprocess import CompletedProcess
+        key = next(arg.removeprefix("--job-name=ts-") for arg in cmd if arg.startswith("--job-name="))
+        invocations[key] = cmd
+        return CompletedProcess(cmd, 0, f"{len(invocations)};cluster\n", "")
+
+    monkeypatch.setattr(workflow, "_tools", lambda _: {"sbatch": "/mock/sbatch"})
+    monkeypatch.setattr(workflow.subprocess, "run", submit)
+    result = workflow.submit_slurm(tmp_path, tasks, Slurm(
+        partition="compute", default=Resource(cpus=2, memory="16G", time="01:00:00"),
+        finalize=Resource(memory="64G"),
+    ))
+    for task in tasks:
+        command = invocations[task.key]
+        assert "--kill-on-invalid-dep=yes" in command
+        assert "--partition=compute" in command
+        deps = [arg for arg in command if arg.startswith("--dependency=")]
+        assert deps == (["--dependency=afterok:" + ":".join(result["jobs"][key] for key in task.depends)]
+                        if task.depends else [])
+    assert {"--cpus-per-task=2", "--mem=64G", "--time=01:00:00"} <= set(invocations["finalize-root"])
+    assert result["final_job"] == result["jobs"]["finalize-root"]
+
+
+def test_export_projects_only_reached_bases_and_applies_final_filters(tmp_path):
+    plan = make_plan(tmp_path)
+    downward = tmp_path / "downward"
+    downward.mkdir()
+    (downward / "manifest.json").write_text("{}\n")
+    block_fields = ("node", "coarse_block_id", "coarse_family_id", "chrom", "start", "end", "anchor")
+    _table(downward / "coarse_blocks.tsv", block_fields,
+           [dict(zip(block_fields, (node, node, "f", "chr1", start, end,
+                                    "yes" if node == "root" else "no"), strict=True))
+            for node, start, end in (("root", 0, 100), ("inner", 100, 140), ("A", 190, 220),
+                                     ("B", 30, 40), ("C", 50, 60))])
+    edge_fields = ("parent_node", "child_node", "parent_coarse_block_id", "child_coarse_block_id",
+                   "parent_start", "parent_end", "child_start", "child_end", "strand", "coarse_family_link")
+    _table(downward / "edge_support.tsv", edge_fields,
+           [dict(zip(edge_fields, (parent, child, parent, child, p0, p1, c0, c1, strand, "yes"), strict=True))
+            for parent, child, p0, p1, c0, c1, strand in (
+                ("root", "inner", 0, 20, 100, 120, "+"),
+                ("inner", "A", 110, 130, 190, 210, "-"),
+                ("inner", "B", 125, 135, 30, 40, "+"),
+                ("root", "C", 70, 80, 50, 60, "+"),
+            )])
+    filters = {"min_anchor_span_bp": 100, "min_leaf_aligned_bp": 10, "min_species": 2}
+    export_final_blocks(tmp_path, plan, {}, filters)
+    result = tmp_path / "final"
+    assert (result / "COMPLETE").is_file()
+    assert [(row["leaf_start"], row["leaf_end"], row["aligned_bp"])
+            for row in _rows(result / "A.blocks.tsv")] == [("200", "210", "10")]
+    assert list(_rows(result / "B.blocks.tsv")) == []
+    assert [row["anchor_id"] for row in _rows(result / "C.blocks.tsv")] == ["root"]
+    checkpoint = (result / "manifest.json").read_bytes()
+    export_final_blocks(tmp_path, plan, {}, filters)
+    assert (result / "manifest.json").read_bytes() == checkpoint

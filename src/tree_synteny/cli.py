@@ -326,6 +326,33 @@ def _refine_downward(args):
     return 0
 
 
+def _run_hal_workflow(args: argparse.Namespace) -> int:
+    from .workflow import run_hal
+    from .workflow_config import load_config
+
+    try:
+        config = load_config(args.config)
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+    results = run_hal(args.hal, args.output_dir, config, executor=args.executor,
+                      resume=args.resume, dry_run=args.dry_run)
+    output = Path(args.output_dir).resolve()
+    if args.dry_run:
+        print(f"wrote {output / 'dry-run-plan.json'}")
+    elif args.executor == "slurm":
+        print(f"submitted final Slurm job {results['final_job']}; job IDs in {output / 'slurm/jobs.json'}")
+    else:
+        print(f"wrote final per-species blocks to {output / 'final'}")
+    return 0
+
+
+def _hal_task(args: argparse.Namespace) -> int:
+    from .workflow import run_task
+
+    run_task(args.output_dir, args.task)
+    return 0
+
+
 def _query_descendants(args: argparse.Namespace) -> int:
     interval = None if args.start is None else (args.start, args.end)
     import json
@@ -539,6 +566,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--region-end", type=int, help="bounded parent-region end")
     run.add_argument("--region-node", help="bounded-region ancestor node (currently the guide-tree root)")
     run.set_defaults(func=_run_tree)
+
+    workflow = subparsers.add_parser("run-hal", help="schedule an end-to-end workflow from a HAL file")
+    workflow.add_argument("--hal", required=True, help="decompressed HAL file on shared storage")
+    workflow.add_argument("--output-dir", required=True)
+    workflow.add_argument("--config", help="JSON terminal algorithm, reconciliation, export and execution settings")
+    workflow.add_argument("--executor", choices=("local", "slurm"), default="local")
+    workflow.add_argument("--resume", action="store_true", help="reuse verified checkpoints; submit only after previous jobs end")
+    workflow.add_argument("--dry-run", action="store_true", help="read the HAL tree and write the DAG without submitting jobs")
+    workflow.set_defaults(func=_run_hal_workflow)
+
+    task = subparsers.add_parser("_hal-task", help=argparse.SUPPRESS)
+    task.add_argument("output_dir")
+    task.add_argument("task")
+    task.set_defaults(func=_hal_task)
 
     downward = subparsers.add_parser("refine-downward", help="refine stored common-refinement checkpoints without HAL")
     downward.add_argument("--tree", required=True)

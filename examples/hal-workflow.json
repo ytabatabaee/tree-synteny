@@ -1,0 +1,16 @@
+{
+  "terminal": {
+    "method": "halsynteny"
+  },
+  "reconciliation": {
+    "block_gap_policy": "inherited"
+  },
+  "filters": {
+    "min_anchor_span_bp": 5000,
+    "min_leaf_aligned_bp": 1,
+    "min_species": 1
+  },
+  "execution": {
+    "workers": 4
+  }
+}

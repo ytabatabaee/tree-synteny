@@ -27,6 +27,8 @@ For live coordinate extraction, install the [HAL tools](https://github.com/Compa
 
 ## Usage
 
+Use [`tree-synteny run-hal`](docs/HAL_WORKFLOW.md) to start from a HAL file and a JSON configuration with local workers or Slurm.
+
 Use `tree-synteny run-tree` with a rooted binary Newick tree, a node-to-genome table, a leaf block source, and a coordinate-mapping backend. The block-aware policy keeps short alignment components available during reconciliation. The minimum block length applies to the final size annotation, so a short component can support a much longer block.
 
 Use `tree-synteny reconcile-node` to compare two child block sets at a single parent. The input can be exact run tables or saved-source descriptors. The copy scope defaults to local copy IDs. A global copy scope is available for inputs that establish copy correspondence across children.
@@ -54,6 +56,7 @@ The run writes per-node checkpoints under `pilot-output/nodes/`. For the block-f
 
 ## Documentation
 
+- [Run from a HAL file with local workers or Slurm](docs/HAL_WORKFLOW.md)
 - [Input formats, reconciliation, and global exports](docs/RECONCILIATION.md)
 - [Architecture](docs/ARCHITECTURE.md) and [checkpoint formats](docs/CHECKPOINT_SCHEMA.md)
 - [HAL extraction](docs/HAL_EXTRACTION.md) and [halSynteny consistency](docs/HALSYNTENY_CONSISTENCY.md)
