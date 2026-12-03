@@ -401,15 +401,17 @@ def _git_commit() -> str:
         return ""
 
 
-def load_package(path: str | Path, node_id: str, hal_genome: str) -> NodePackage:
+def load_package(path: str | Path, node_id: str, hal_genome: str, *, blocks_only=False) -> NodePackage:
     package_path = Path(path)
     if not (package_path / "COMPLETE").exists():
         raise CheckpointError(f"incomplete checkpoint: {package_path}")
     blocks = tuple(read_node_blocks(package_path / "blocks.tsv"))
-    node_occurrences = tuple(read_node_occurrences(package_path / "node_occurrences.tsv"))
-    leaf_occurrences = tuple(read_leaf_occurrences(package_path / "leaf_occurrences.tsv"))
     manifest = json.loads((package_path / "manifest.json").read_text(encoding="utf-8"))
     _validate_output_checksums(package_path, manifest)
+    if blocks_only:
+        return NodePackage(node_id, hal_genome, package_path, blocks, (), (), manifest)
+    node_occurrences = tuple(read_node_occurrences(package_path / "node_occurrences.tsv"))
+    leaf_occurrences = tuple(read_leaf_occurrences(package_path / "leaf_occurrences.tsv"))
     edge_path = package_path / "parent_edge_runs.tsv"
     edge_runs = tuple(read_edge_mapping_runs(edge_path)) if edge_path.exists() else ()
     return NodePackage(node_id, hal_genome, package_path, blocks, node_occurrences, leaf_occurrences, manifest, edge_runs)

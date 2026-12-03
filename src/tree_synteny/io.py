@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from sys import intern
 from collections.abc import Iterable
 from dataclasses import asdict
 from itertools import pairwise
@@ -268,8 +269,7 @@ def read_parent_runs(path: str | Path) -> list[ParentMappedRun]:
     return records
 
 
-def read_node_blocks(path: str | Path) -> list[NodeBlock]:
-    records: list[NodeBlock] = []
+def iter_node_blocks(path: str | Path) -> Iterable[NodeBlock]:
     with Path(path).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
@@ -279,24 +279,24 @@ def read_node_blocks(path: str | Path) -> list[NodeBlock]:
             raise ValueError(f"missing required columns: {', '.join(missing)}")
         for line_number, row in enumerate(reader, start=2):
             try:
-                records.append(
-                    NodeBlock(
-                        row["block_id"],
-                        row["node"],
-                        row["chrom"],
-                        int(row["start"]),
-                        int(row["end"]),
-                        row["classification"],
-                        row["mapping_status"],
-                    )
+                yield NodeBlock(
+                    row["block_id"],
+                    intern(row["node"]),
+                    intern(row["chrom"]),
+                    int(row["start"]),
+                    int(row["end"]),
+                    intern(row["classification"]),
+                    intern(row["mapping_status"]),
                 )
             except (KeyError, ValueError) as exc:
                 raise ValueError(f"invalid node block at line {line_number}: {exc}") from exc
-    return records
 
 
-def read_node_occurrences(path: str | Path) -> list[NodeBlockOccurrence]:
-    records: list[NodeBlockOccurrence] = []
+def read_node_blocks(path: str | Path) -> list[NodeBlock]:
+    return list(iter_node_blocks(path))
+
+
+def iter_node_occurrences(path: str | Path) -> Iterable[NodeBlockOccurrence]:
     with Path(path).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
@@ -306,26 +306,26 @@ def read_node_occurrences(path: str | Path) -> list[NodeBlockOccurrence]:
             raise ValueError(f"missing required columns: {', '.join(missing)}")
         for line_number, row in enumerate(reader, start=2):
             try:
-                records.append(
-                    NodeBlockOccurrence(
-                        row["block_id"],
-                        row["node"],
-                        row["node_chrom"],
-                        int(row["node_start"]),
-                        int(row["node_end"]),
-                        row["occurrence_id"],
-                        row["copy_id"],
-                        row["status"],
-                        row["source_block_id"],
-                    )
+                yield NodeBlockOccurrence(
+                    row["block_id"],
+                    row["node"],
+                    row["node_chrom"],
+                    int(row["node_start"]),
+                    int(row["node_end"]),
+                    row["occurrence_id"],
+                    row["copy_id"],
+                    row["status"],
+                    row["source_block_id"],
                 )
             except (KeyError, ValueError) as exc:
                 raise ValueError(f"invalid node occurrence at line {line_number}: {exc}") from exc
-    return records
 
 
-def read_leaf_occurrences(path: str | Path) -> list[LeafOccurrence]:
-    records: list[LeafOccurrence] = []
+def read_node_occurrences(path: str | Path) -> list[NodeBlockOccurrence]:
+    return list(iter_node_occurrences(path))
+
+
+def iter_leaf_occurrences(path: str | Path) -> Iterable[LeafOccurrence]:
     with Path(path).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
@@ -335,27 +335,28 @@ def read_leaf_occurrences(path: str | Path) -> list[LeafOccurrence]:
             raise ValueError(f"missing required columns: {', '.join(missing)}")
         for line_number, row in enumerate(reader, start=2):
             try:
-                records.append(
-                    LeafOccurrence(
-                        row["block_id"],
-                        row["occurrence_id"],
-                        row["leaf"],
-                        row["chrom"],
-                        int(row["start"]),
-                        int(row["end"]),
-                        row["strand"],
-                        row["copy_id"],
-                        row["status"],
-                        row["source"],
-                        row["node"],
-                        row["node_chrom"],
-                        int(row["node_start"]),
-                        int(row["node_end"]),
-                    )
+                yield LeafOccurrence(
+                    row["block_id"],
+                    row["occurrence_id"],
+                    row["leaf"],
+                    row["chrom"],
+                    int(row["start"]),
+                    int(row["end"]),
+                    row["strand"],
+                    row["copy_id"],
+                    row["status"],
+                    row["source"],
+                    row["node"],
+                    row["node_chrom"],
+                    int(row["node_start"]),
+                    int(row["node_end"]),
                 )
             except (KeyError, ValueError) as exc:
                 raise ValueError(f"invalid leaf occurrence at line {line_number}: {exc}") from exc
-    return records
+
+
+def read_leaf_occurrences(path: str | Path) -> list[LeafOccurrence]:
+    return list(iter_leaf_occurrences(path))
 
 
 def read_reconciled_occurrences(path: str | Path) -> list[ReconciledOccurrence]:
@@ -367,8 +368,7 @@ def read_reconciled_occurrences(path: str | Path) -> list[ReconciledOccurrence]:
         ]
 
 
-def read_edge_mapping_runs(path: str | Path) -> list[EdgeMappingRun]:
-    records: list[EdgeMappingRun] = []
+def iter_edge_mapping_runs(path: str | Path) -> Iterable[EdgeMappingRun]:
     with Path(path).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
@@ -378,45 +378,46 @@ def read_edge_mapping_runs(path: str | Path) -> list[EdgeMappingRun]:
             raise ValueError(f"missing required columns: {', '.join(missing)}")
         for line_number, row in enumerate(reader, start=2):
             try:
-                records.append(
-                    EdgeMappingRun(
-                        row["child_node"],
-                        row["child_block_id"],
-                        row["child_occurrence_id"],
-                        row["child_chrom"],
-                        int(row["child_start"]),
-                        int(row["child_end"]),
-                        row["parent_node"],
-                        row["parent_chrom"],
-                        int(row["parent_start"]),
-                        int(row["parent_end"]),
-                        row["strand"],
-                        row["copy_id"],
-                        row["status"],
-                        row["source_anchor_id"],
-                        row["tool"],
-                        row["command"],
-                        row.get("hypothesis_id", ""),
-                        row.get("query_strand", ""),
-                        row.get("target_strand_explicit", ""),
-                        row.get("raw_strand_field", ""),
-                        int(row.get("psl_line_number") or 0),
-                        int(row.get("component_order") or 0),
-                        row.get("raw_mapping_outcome", ""),
-                        row.get("inherited_barrier_status", ""),
-                        row.get("inherited_barrier_reason", ""),
-                        row.get("synteny_chain_id", ""),
-                        row.get("component_id", ""),
-                        row.get("current_edge_barrier_status", ""),
-                        row.get("current_edge_barrier_reason", ""),
-                        row.get("source_block_id", ""),
-                        row.get("fragment_id", ""),
-                        row.get("projection_copy_id", ""),
-                    )
+                yield EdgeMappingRun(
+                    intern(row["child_node"]),
+                    row["child_block_id"],
+                    row["child_occurrence_id"],
+                    intern(row["child_chrom"]),
+                    int(row["child_start"]),
+                    int(row["child_end"]),
+                    intern(row["parent_node"]),
+                    intern(row["parent_chrom"]),
+                    int(row["parent_start"]),
+                    int(row["parent_end"]),
+                    row["strand"],
+                    row["copy_id"],
+                    intern(row["status"]),
+                    row["source_anchor_id"],
+                    intern(row["tool"]),
+                    intern(row["command"]),
+                    row.get("hypothesis_id", ""),
+                    row.get("query_strand", ""),
+                    row.get("target_strand_explicit", ""),
+                    row.get("raw_strand_field", ""),
+                    int(row.get("psl_line_number") or 0),
+                    int(row.get("component_order") or 0),
+                    row.get("raw_mapping_outcome", ""),
+                    row.get("inherited_barrier_status", ""),
+                    row.get("inherited_barrier_reason", ""),
+                    row.get("synteny_chain_id", ""),
+                    row.get("component_id", ""),
+                    row.get("current_edge_barrier_status", ""),
+                    row.get("current_edge_barrier_reason", ""),
+                    row.get("source_block_id", ""),
+                    row.get("fragment_id", ""),
+                    row.get("projection_copy_id", ""),
                 )
             except (KeyError, ValueError) as exc:
                 raise ValueError(f"invalid edge mapping at line {line_number}: {exc}") from exc
-    return records
+
+
+def read_edge_mapping_runs(path: str | Path) -> list[EdgeMappingRun]:
+    return list(iter_edge_mapping_runs(path))
 
 
 def read_leaf_seed_blocks(path: str | Path) -> list[dict[str, str]]:
