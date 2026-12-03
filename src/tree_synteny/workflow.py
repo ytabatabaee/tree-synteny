@@ -16,11 +16,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import mkdtemp
 
-from .block_inputs import read_source
+from .block_inputs import block_runs, read_block_source
 from .extract import EdgeExtractionResult
 from .hal import _run_hal_stats
 from .io import (
-    read_edge_mapping_runs,
+    iter_edge_mapping_runs,
     write_edge_mapping_runs,
     write_leaf_occurrences,
     write_node_blocks,
@@ -289,12 +289,14 @@ def _outgoing(output, package, parent):
         raise CheckpointError(f"projection is stale: {path}")
     _can_reuse(path, metadata["parameters"], {}, package.manifest["run_identity"])
     payload = _read_json(path / "extraction.json")
+    unmapped = tuple(UnmappedEdgeEvidence(**row) for row in payload.pop("unmapped"))
+    block_states = payload.pop("block_states")
+    if block_states is not None:
+        block_states = tuple(EdgeBlockState(**row) for row in block_states)
     return EdgeExtractionResult(
-        tuple(read_edge_mapping_runs(path / "runs.tsv")),
-        tuple(UnmappedEdgeEvidence(**row) for row in payload["unmapped"]),
+        tuple(iter_edge_mapping_runs(path / "runs.tsv")), unmapped,
         payload["backend"], payload["tool_versions"], tuple(map(tuple, payload["commands"])),
-        tuple(payload["warnings"]), (),
-        None if payload["block_states"] is None else tuple(EdgeBlockState(**row) for row in payload["block_states"]),
+        tuple(payload["warnings"]), (), block_states,
         payload["edge_statistics"],
     )
 
@@ -303,8 +305,9 @@ def _dependency(package):
     return sha256_file(package.path / "manifest.json")
 
 
-def _load_node(output, node, identity):
-    package = load_package(output / "nodes" / node, node, node)
+def _load_node(output, node, identity, *, terminal_runs=False):
+    package = load_package(output / "nodes" / node, node, node, blocks_only=not terminal_runs,
+                           include_occurrences=False)
     if package.manifest.get("run_identity") != identity:
         raise CheckpointError(f"node checkpoint belongs to a different workflow: {node}")
     return package
@@ -376,8 +379,8 @@ def _terminal(output, task, plan, description, parent):
     work = _attempt(output, task)
     descriptor = extract_terminal(work, description["tools"], description["hal"], leaf, parent,
                                   method, output / "sequences")
-    groups, runs, inputs = read_source(descriptor, work, leaf, parent)
-    seeds, occurrences, descendants = [], [], []
+    groups, inputs = read_block_source(descriptor, work)
+    seeds, occurrences = [], []
     for group in groups:
         pairs = group.placements[0].components
         chrom = pairs[0].child_chrom
@@ -387,10 +390,15 @@ def _terminal(output, task, plan, description, parent):
         occurrences.append(NodeBlockOccurrence(
             block, leaf, chrom, start, end, occurrence, group.copy_id, "unique", block,
         ))
-        descendants.extend(LeafOccurrence(
-            block, occurrence, leaf, chrom, pair.child_start, pair.child_end, "+",
-            group.copy_id, "unique", method["method"], leaf, chrom, pair.child_start, pair.child_end,
-        ) for pair in pairs)
+
+    def descendant_rows():
+        for group in groups:
+            for pair in group.placements[0].components:
+                yield LeafOccurrence(
+                    group.block_id, group.occurrence_id, leaf, pair.child_chrom,
+                    pair.child_start, pair.child_end, "+", group.copy_id, "unique", method["method"],
+                    leaf, pair.child_chrom, pair.child_start, pair.child_end,
+                )
     manifest = _manifest_parameters(identity, parameters) | {
         "kind": "leaf", "node_id": leaf, "hal_genome": leaf, "parent_node": parent,
         "tree_sha256": plan.tree_sha256, "node_map_sha256": plan.node_map_sha256,
@@ -401,8 +409,8 @@ def _terminal(output, task, plan, description, parent):
     _write_checkpoint_files(path, {
         "blocks.tsv": lambda dest: write_node_blocks(dest, seeds),
         "node_occurrences.tsv": lambda dest: write_node_occurrences(dest, occurrences),
-        "leaf_occurrences.tsv": lambda dest: write_leaf_occurrences(dest, descendants),
-        "parent_edge_runs.tsv": lambda dest: write_edge_mapping_runs(dest, runs),
+        "leaf_occurrences.tsv": lambda dest: write_leaf_occurrences(dest, descendant_rows()),
+        "parent_edge_runs.tsv": lambda dest: write_edge_mapping_runs(dest, block_runs(groups, leaf, parent)),
         "summary.json": lambda dest: _write_json_atomic(dest, {"blocks": len(seeds)}),
     }, manifest)
 
@@ -434,7 +442,8 @@ def run_task(directory, key):
             _save_project(output, identity, description, package, parents[node])
         elif kind == "reconcile":
             step = next(step for step in plan.steps if step.node_id == node)
-            left, right = (_load_node(output, child, identity)
+            ancestors = {item.node_id for item in plan.steps}
+            left, right = (_load_node(output, child, identity, terminal_runs=child not in ancestors)
                            for child in (step.left_child, step.right_child))
             path = output / "nodes" / node
             if not _can_reuse(path, _parameters(config, plan, identity),

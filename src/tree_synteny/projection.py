@@ -192,7 +192,8 @@ def analyze_projections(records, config):
 
     conflicts = defaultdict(list)
     occupied = {}
-    for (node, block, occurrence, species), runs in originals.items():
+    for node, block, occurrence, species in tuple(originals):
+        runs = originals.pop((node, block, occurrence, species))
         by_copy = defaultdict(list)
         for run in runs:
             by_copy[run.copy_id].append(run)
@@ -227,7 +228,8 @@ def analyze_projections(records, config):
 
     segments = []
     bounded = config.block_gap_policy == "bounded"
-    for key, runs in sorted(placements.items()):
+    for key in sorted(placements):
+        runs = placements.pop(key)
         identity, block_id, child_chrom, hypothesis, _ = key
         starts, ends = occupied[identity, child_chrom]
         geometry = _canonical_geometry(runs, identity[3])

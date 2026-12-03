@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import pairwise
+from itertools import chain, groupby, pairwise
 
 from .models import NodeBlock, ParentMappedRun
 from .projection import (
@@ -503,8 +503,14 @@ def _sweep_chromosome(
     segments=(),
     issues=(),
 ) -> list[_Atom]:
-    records = [("left", record) for record in left] + [("right", record) for record in right]
-    boundaries = {point for _, record in records for point in (record.parent_start, record.parent_end)}
+    starts: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
+    ends: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
+    for side, records in (("left", left), ("right", right)):
+        for record in records:
+            event = (side, record)
+            starts[record.parent_start].append(event)
+            ends[record.parent_end].append(event)
+    boundaries = starts.keys() | ends.keys()
     span_starts, span_ends = defaultdict(list), defaultdict(list)
     for segment in segments:
         span_starts[segment.start].append(segment.segment_id)
@@ -515,32 +521,36 @@ def _sweep_chromosome(
         issue_starts[issue.start].append(issue)
         issue_ends[issue.end].append(issue)
     topology = set()
+    empty = frozenset()
+    topology_snapshot = empty
     active_issues = set()
-    starts: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
-    ends: dict[int, list[tuple[str, ParentMappedRun]]] = defaultdict(list)
-    for side, record in records:
-        starts[record.parent_start].append((side, record))
-        ends[record.parent_end].append((side, record))
     active: dict[str, dict[tuple[str, ...], ParentMappedRun]] = {
         "left": {},
         "right": {},
     }
     atoms: list[_Atom] = []
-    for start, end in pairwise(sorted(boundaries)):
-        topology.difference_update(span_ends[start])
-        topology.update(span_starts[start])
-        active_issues.difference_update(issue_ends[start])
-        active_issues.update(issue_starts[start])
-        for side, record in ends[start]:
+    points = sorted(boundaries)
+    del boundaries
+    for start, end in pairwise(points):
+        leaving, entering = span_ends.pop(start, ()), span_starts.pop(start, ())
+        if leaving or entering:
+            topology.difference_update(leaving)
+            topology.update(entering)
+            topology_snapshot = frozenset(topology) if topology else empty
+        active_issues.difference_update(issue_ends.pop(start, ()))
+        active_issues.update(issue_starts.pop(start, ()))
+        for side, record in ends.pop(start, ()):
             active[side].pop(record.record_id, None)
-        for side, record in starts[start]:
+        for side, record in starts.pop(start, ()):
             active[side][record.record_id] = record
         left_active = tuple(sorted(active["left"].values(), key=_record_sort_key))
         right_active = tuple(sorted(active["right"].values(), key=_record_sort_key))
         if not left_active and not right_active:
             continue
-        sources = {source_identity(run) for run in left_active + right_active} if active_issues else set()
-        local_issues = frozenset(issue.kind for issue in active_issues if issue.source in sources)
+        local_issues = empty
+        if active_issues:
+            sources = {source_identity(run) for run in left_active + right_active}
+            local_issues = frozenset(issue.kind for issue in active_issues if issue.source in sources)
         classification = _classify(left_active, right_active, order_conflicts, config, local_issues)
         atoms.append(
             _Atom(
@@ -551,7 +561,7 @@ def _sweep_chromosome(
                 right_active,
                 classification,
                 config.block_aware or end - start >= config.min_block_length,
-                topology=frozenset(topology),
+                topology=topology_snapshot,
                 projection_issues=local_issues,
             )
         )
@@ -790,41 +800,57 @@ def _local_quality(atom):
     return quality
 
 
-def _relationship(
-    record: ParentMappedRun,
-    group: list[_Atom],
-    atoms: list[_Atom],
-    precomputed: tuple[int, int, frozenset[str], int, int] | None = None,
-) -> str:
+@dataclass(slots=True)
+class _Relationship:
+    filtered: bool = False
+    retained_bp: int = 0
+    first_block: str = ""
+    split: bool = False
+
+
+def _chromosome_relationships(atoms):
+    relationships: dict[ParentMappedRun, _Relationship] = {}
+    for atom in atoms:
+        width = atom.end - atom.start
+        for record in atom.left + atom.right:
+            stats = relationships.get(record)
+            if stats is None:
+                stats = relationships[record] = _Relationship()
+            if atom.retained:
+                stats.retained_bp += width
+                if not stats.first_block:
+                    stats.first_block = atom.block_id
+                elif stats.first_block != atom.block_id:
+                    stats.split = True
+            else:
+                stats.filtered = True
+    return relationships
+
+
+def _atoms_with_merge_reasons(atoms, decisions):
+    by_sequence = groupby(decisions, key=lambda decision: decision.parent_chrom)
+    decision_chrom, local_decisions = next(by_sequence, (None, ()))
+    for chrom, local_atoms in groupby(atoms, key=lambda atom: atom.chrom):
+        reasons = {}
+        if decision_chrom == chrom:
+            reasons = {decision.right_start: decision.accepted_reason if decision.can_merge else "not_merged"
+                       for decision in local_decisions}
+            decision_chrom, local_decisions = next(by_sequence, (None, ()))
+        for atom in local_atoms:
+            yield atom, reasons.get(atom.start, "not_merged")
+
+
+def _relationship(record: ParentMappedRun, stats: _Relationship, group_coverage: int,
+                  group_count: int) -> str:
     if record.status in {"duplicated", "ambiguous", "unaligned"}:
         return record.status
 
     record_length = record.parent_end - record.parent_start
-    if precomputed is None:
-        filtered_coverage = sum(
-            atom.end - atom.start
-            for atom in atoms
-            if not atom.retained and (record in atom.left or record in atom.right)
-        )
-        retained_atoms = [
-            atom for atom in atoms if atom.retained and (record in atom.left or record in atom.right)
-        ]
-        retained_coverage = sum(atom.end - atom.start for atom in retained_atoms)
-        retained_blocks = {atom.block_id for atom in retained_atoms if atom.block_id}
-        group_coverage = sum(
-            atom.end - atom.start
-            for atom in group
-            if record in atom.left or record in atom.right
-        )
-        group_count = sum(record in atom.left or record in atom.right for atom in group)
-    else:
-        filtered_coverage, retained_coverage, retained_blocks, group_coverage, group_count = precomputed
-
-    if filtered_coverage:
+    if stats.filtered:
         return "filtered_partial"
-    if len(retained_blocks) > 1:
-        return "split_partial" if retained_coverage < record_length else "split"
-    if len(group) > 1 and group_count > 1:
+    if stats.split:
+        return "split_partial" if stats.retained_bp < record_length else "split"
+    if group_count > 1:
         return "merged"
     if group_coverage < record_length:
         return "split_partial"
@@ -836,7 +862,7 @@ def _project_occurrences(
     block_start: int,
     block_end: int,
     records: tuple[ParentMappedRun, ...],
-    left_runs: set[ParentMappedRun],
+    is_left,
     parent_node: str,
     parent_chrom: str,
     *,
@@ -854,7 +880,7 @@ def _project_occurrences(
             continue
         if block_aware and status == "unaligned":
             continue
-        side = "left" if record in left_runs else "right"
+        side = "left" if is_left(record) else "right"
         key = (
             side,
             record.child_node,
@@ -1000,21 +1026,25 @@ def reconcile_node(
 ) -> ReconcileResult:
     """Reconcile two child systems already mapped into one common parent."""
     config = config or ReconcileConfig(block_aware=True)
-    all_runs = left_runs + right_runs
-    left_run_set = set(left_runs)
-    if any(run.parent_node != parent_node for run in all_runs):
-        found = sorted({run.parent_node for run in all_runs})
+    input_sides = left_runs, right_runs
+    input_count = len(left_runs) + len(right_runs)
+    if any(run.parent_node != parent_node for run in chain.from_iterable(input_sides)):
+        found = sorted({run.parent_node for run in chain.from_iterable(input_sides)})
         raise ValueError(f"all runs must use requested parent node {parent_node!r}; found {found}")
     if any(run.child_node != left_node for run in left_runs):
         raise ValueError(f"left input contains records not from left node {left_node!r}")
     if any(run.child_node != right_node for run in right_runs):
         raise ValueError(f"right input contains records not from right node {right_node!r}")
-    record_ids = [run.record_id for run in all_runs]
-    if len(record_ids) != len(set(record_ids)):
+    if len({run.record_id for run in chain.from_iterable(input_sides)}) != input_count:
         raise ValueError("duplicate record identity (child node/block/occurrence/source anchor)")
+    if left_node == right_node:
+        is_left = set(left_runs).__contains__
+    else:
+        def is_left(record):
+            return record.child_node == left_node
 
-    order_conflicts = set() if config.block_aware else _order_conflicts(all_runs)
-    segments, issues = analyze_projections(all_runs, config) if config.block_aware else ((), ())
+    order_conflicts = set() if config.block_aware else _order_conflicts(chain.from_iterable(input_sides))
+    segments, issues = analyze_projections(chain.from_iterable(input_sides), config) if config.block_aware else ((), ())
     segments_by_chrom, issues_by_chrom = defaultdict(list), defaultdict(list)
     for segment in segments:
         segments_by_chrom[segment.parent_chrom].append(segment)
@@ -1036,6 +1066,7 @@ def reconcile_node(
             _sweep_chromosome(chrom, sides["left"], sides["right"], config, order_conflicts,
                               segments_by_chrom[chrom], issues_by_chrom[chrom])
         )
+    del by_chrom, segments_by_chrom, issues_by_chrom
     if profile is not None:
         profile["atomic_sweep_and_classification"] += time.perf_counter() - stage_start
 
@@ -1086,21 +1117,25 @@ def reconcile_node(
         for atom in group:
             atom.block_id = block_id
 
-    # Build relationship aggregates once from record/atom incidences.  The
-    # previous implementation rescanned every atom for every provenance row,
-    # which became quadratic for large indexed regions.
-    relationship_stats: dict[ParentMappedRun, list[object]] = {}
-    for atom in atoms:
-        atom_length = atom.end - atom.start
-        for record in atom.left + atom.right:
-            stats = relationship_stats.setdefault(record, [0, 0, set(), 0, 0])
-            if atom.retained:
-                stats[1] += atom_length
-                if atom.block_id:
-                    stats[2].add(atom.block_id)
+    # A mapped record belongs to one parent sequence. Keep only that
+    # sequence's provenance counters while generating its parent blocks.
+    atom_chromosomes = groupby(atoms, key=lambda atom: atom.chrom)
+    current_chrom = None
+    relationship_stats = {}
+    split_records = 0
+    for index, group in enumerate(groups, start=1):
+        chrom = group[0].chrom
+        if chrom != current_chrom:
+            del relationship_stats
+            for atom_chrom, chromosome_atoms in atom_chromosomes:
+                if atom_chrom == chrom:
+                    relationship_stats = _chromosome_relationships(chromosome_atoms)
+                    break
             else:
-                stats[0] += atom_length
-    for group in groups:
+                raise BarrierInvariantError(f"parent block has no intervals on {chrom}")
+            current_chrom = chrom
+            split_records += sum(stats.split for stats in relationship_stats.values())
+
         group_coverage: dict[ParentMappedRun, list[int]] = {}
         for atom in group:
             atom_length = atom.end - atom.start
@@ -1108,23 +1143,15 @@ def reconcile_node(
                 values = group_coverage.setdefault(record, [0, 0])
                 values[0] += atom_length
                 values[1] += 1
-        for record, (coverage, count) in group_coverage.items():
-            stats = relationship_stats[record]
-            stats[3] = coverage
-            stats[4] = count
-
-    for index, group in enumerate(groups, start=1):
         block_id = f"HMSP{index:08d}"
-        records = tuple(
-            sorted({record for atom in group for record in atom.left + atom.right}, key=_record_sort_key)
-        )
+        records = tuple(sorted(group_coverage, key=_record_sort_key))
         _validate_barrier_group(group, records, block_aware=config.block_aware)
         block_occurrences = _project_occurrences(
             block_id,
             group[0].start,
             group[-1].end,
             records,
-            left_run_set,
+            is_left,
             parent_node,
             group[0].chrom,
             block_aware=config.block_aware,
@@ -1163,8 +1190,7 @@ def reconcile_node(
             )
         )
         for record in records:
-            side = "left" if record in left_run_set else "right"
-            stats = relationship_stats[record]
+            side = "left" if is_left(record) else "right"
             provenance.append(
                 ProvenanceRecord(
                     block_id,
@@ -1173,20 +1199,15 @@ def reconcile_node(
                     record.child_block_id,
                     record.child_occurrence_id,
                     record.source_anchor_id,
-                    _relationship(record, group, atoms, (
-                        stats[0], stats[1], frozenset(stats[2]), stats[3], stats[4]
-                    )),
+                    _relationship(record, relationship_stats[record], *group_coverage[record]),
                 )
             )
+    merges = sum(max(0, len(group) - 1) for group in groups)
+    del relationship_stats, atom_chromosomes, groups, projection_issues
 
     atomic_rows: list[AtomicInterval] = []
     blocks_by_id = {block.block_id: block for block in blocks}
-    decision_by_start = {
-        (decision.parent_chrom, decision.right_start):
-            (decision.accepted_reason if decision.can_merge else "not_merged")
-        for decision in decisions
-    }
-    for index, atom in enumerate(atoms, start=1):
+    for index, (atom, merge_reason) in enumerate(_atoms_with_merge_reasons(atoms, decisions), start=1):
         merged = bool(atom.block_id and blocks_by_id[atom.block_id].atomic_interval_count > 1)
         atomic_rows.append(
             AtomicInterval(
@@ -1211,7 +1232,7 @@ def reconcile_node(
                 if merged and config.block_aware
                 else "identical evidence; collinear monotonic projections"
                 if merged
-                else decision_by_start.get((atom.chrom, atom.start), "not_merged"),
+                else merge_reason,
                 atom.block_id,
             )
         )
@@ -1241,7 +1262,6 @@ def reconcile_node(
         for atom in atoms
         if atom.classification in explanations
     )
-    split_records = sum(1 for record in all_runs if len(relationship_stats[record][2]) > 1)
     if profile is not None:
         profile["occurrence_projection_and_provenance"] += time.perf_counter() - stage_start
     warnings = (
@@ -1254,7 +1274,7 @@ def reconcile_node(
     classification_counts = {name: sum(1 for atom in atoms if atom.classification == name) for name in CLASSIFICATIONS}
     classification_bp = {name: sum(atom.end - atom.start for atom in atoms if atom.classification == name) for name in CLASSIFICATIONS}
     retained = sum(atom.retained for atom in atoms)
-    mapped_blocks = len({(run.child_node, run.child_block_id) for run in all_runs})
+    mapped_blocks = len({(run.child_node, run.child_block_id) for run in chain.from_iterable(input_sides)})
     statistics = {
         "left_input_block_count": len({run.child_block_id for run in left_runs}),
         "right_input_block_count": len({run.child_block_id for run in right_runs}),
@@ -1262,7 +1282,8 @@ def reconcile_node(
         "right_mapped_child_block_count": len({run.child_block_id for run in right_runs}),
         "left_mapping_run_count": len(left_runs), "right_mapping_run_count": len(right_runs),
         "left_unmapped_child_block_count": 0, "right_unmapped_child_block_count": 0,
-        "distinct_input_boundaries": len({point for run in all_runs for point in (run.parent_start, run.parent_end)}),
+        "distinct_input_boundaries": len({point for run in chain.from_iterable(input_sides)
+                                          for point in (run.parent_start, run.parent_end)}),
         "covered_atomic_intervals": len(atoms), "below_minimum_length_atoms": sum(not a.retained for a in atoms),
         "retained_atoms_before_merging": retained, "final_parent_blocks": len(blocks),
         "coarse_parent_blocks": len(blocks),
@@ -1272,25 +1293,24 @@ def reconcile_node(
         "compression_ratio": len(blocks) / retained if retained else 0.0,
         "fragmentation_expansion": retained / mapped_blocks if mapped_blocks else 0.0,
         "classification_counts": classification_counts, "classification_bp": classification_bp,
-        "unique_mappings": sum(run.status == "unique" for run in all_runs),
-        "duplicated_mappings": sum(run.status == "duplicated" for run in all_runs),
-        "ambiguous_mappings": sum(run.status == "ambiguous" for run in all_runs),
-        "unaligned_mappings": sum(run.status == "unaligned" for run in all_runs),
+        "unique_mappings": sum(run.status == "unique" for run in chain.from_iterable(input_sides)),
+        "duplicated_mappings": sum(run.status == "duplicated" for run in chain.from_iterable(input_sides)),
+        "ambiguous_mappings": sum(run.status == "ambiguous" for run in chain.from_iterable(input_sides)),
+        "unaligned_mappings": sum(run.status == "unaligned" for run in chain.from_iterable(input_sides)),
         "leaf_occurrences_represented": len(occurrences),
         "merge_rejection_counts": {reason: sum(reason in d.rejection_reasons for d in decisions) for reason in sorted({r for d in decisions for r in d.rejection_reasons})},
     }
+    provenance.sort(key=lambda row: (row.parent_block_id, row.child_side, row.child_node, row.child_block_id,
+                                     row.child_occurrence_id, row.source_anchor_id))
     return ReconcileResult(
         tuple(blocks),
         tuple(occurrences),
         tuple(atomic_rows),
-        tuple(sorted(provenance, key=lambda row: (
-            row.parent_block_id, row.child_side, row.child_node, row.child_block_id,
-            row.child_occurrence_id, row.source_anchor_id,
-        ))),
+        tuple(provenance),
         conflicts,
-        len(all_runs),
+        input_count,
         split_records,
-        sum(max(0, len(group) - 1) for group in groups),
+        merges,
         warnings,
         tuple(decisions),
         statistics,

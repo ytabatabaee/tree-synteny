@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import csv
 import json
-from sys import intern
 from collections.abc import Iterable
-from dataclasses import asdict
 from itertools import pairwise
 from pathlib import Path
+from sys import intern
 
 from .models import (
     AlignmentRun,
@@ -495,11 +494,9 @@ def validate_parent_runs(
 
 def _write_dataclasses(path: str | Path, records: Iterable[object], fields: list[str]) -> None:
     with Path(path).open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
-        for record in records:
-            values = asdict(record)
-            writer.writerow({field: values[field] for field in fields})
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(fields)
+        writer.writerows(tuple(getattr(record, field) for field in fields) for record in records)
 
 
 def write_blocks(path: str | Path, blocks: Iterable[AncestralBlock]) -> None:
@@ -542,7 +539,9 @@ def write_occurrences(path: str | Path, occurrences: Iterable[BlockOccurrence]) 
 
 
 def write_summary(path: str | Path, summary: dict[str, object]) -> None:
-    Path(path).write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with Path(path).open("w", encoding="utf-8") as stream:
+        json.dump(summary, stream, indent=2, sort_keys=True)
+        stream.write("\n")
 
 
 def write_parent_blocks(path: str | Path, records: Iterable[ParentBlock]) -> None:

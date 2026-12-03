@@ -62,7 +62,8 @@ def test_saved_coarse_psl_keeps_all_short_components_and_reverse_pairs(tmp_path)
 def test_chain_net_keeps_nested_fill_and_exact_pairs(tmp_path):
     (tmp_path / "A.chain").write_text(
         "chain 100 P 1000 + 100 160 A 1000 + 10 70 1\n20 20 20\n20\n\n"
-        "chain 80 Q 1000 + 20 30 A 1000 - 950 960 2\n10\n"
+        "chain 80 Q 1000 + 20 30 A 1000 - 950 960 2\n10\n\n"
+        "chain 20 P 1000 + 200 220 A 1000 + 400 420 3\n20\n"
     )
     (tmp_path / "A.net").write_text(
         "net A 1000\n fill 10 60 P + 100 60 id 1 ali 40 type top\n"
@@ -79,6 +80,16 @@ def test_chain_net_keeps_nested_fill_and_exact_pairs(tmp_path):
     provenance = json.loads(nested.command)
     assert provenance["parent_fill"] == next(r.child_block_id for r in runs if r.parent_chrom == "P")
     assert provenance["gap"] == [30, 50]
+
+
+def test_chain_net_retains_chain_until_its_last_fill(tmp_path):
+    (tmp_path / "A.chain").write_text("chain 100 P 1000 + 100 160 A 1000 + 10 70 1\n20 20 20\n20\n")
+    (tmp_path / "A.net").write_text("net A 1000\n fill 10 20 P + 100 20 id 1 ali 20\n"
+                                  " fill 50 20 P + 140 20 id 1 ali 20\n")
+    blocks, runs, _ = read_source({"format": "chain-net", "path": "A.net", "chains": "A.chain"},
+                                  tmp_path, "A", "P")
+    assert len(blocks) == 2
+    assert {(row.child_start, row.parent_start) for row in runs} == {(10, 100), (50, 140)}
 
 
 def edge(child, block, parent, c0, c1, p0, *, chrom="q", target="p", strand="+",

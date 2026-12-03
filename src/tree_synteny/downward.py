@@ -7,10 +7,10 @@ import os
 import resource
 import sqlite3
 import sys
-from contextlib import closing
-from heapq import heappop, heappush
 from collections import defaultdict, deque
+from contextlib import closing
 from dataclasses import asdict, dataclass, replace
+from heapq import heappop, heappush
 from itertools import pairwise
 from pathlib import Path
 from statistics import mean, median

@@ -27,11 +27,12 @@ from .extract import (
 from .hal import inspect_hal
 from .io import (
     LEAF_SEED_FIELDS,
-    read_edge_mapping_runs,
-    read_leaf_occurrences,
+    iter_edge_mapping_runs,
+    iter_leaf_occurrences,
+    iter_node_blocks,
+    iter_node_occurrences,
     read_leaf_seed_blocks,
     read_node_blocks,
-    read_node_occurrences,
     write_atomic_intervals,
     write_conflicts,
     write_edge_mapping_runs,
@@ -204,11 +205,6 @@ def run_tree(
     if config.reconciliation_policy == "block-aware" and config.backend == "hal-synteny-overlay":
         from .psl_extract import HalPslPiecewiseExtractor
         internal_extractor = HalPslPiecewiseExtractor(config.hal)
-    packages = {
-        node_id: load_package(nodes_dir / node_id, node_id, plan.node_to_hal[node_id])
-        for node_id in plan.node_to_hal
-        if (nodes_dir / node_id / "COMPLETE").exists()
-    }
     forced = _forced_nodes(plan, config.force_node)
     for_block_aware = config.reconciliation_policy == "block-aware"
     reused: list[str] = []
@@ -216,8 +212,11 @@ def run_tree(
 
     for step in plan.steps:
         node_path = nodes_dir / step.node_id
-        left_package = packages[step.left_child]
-        right_package = packages[step.right_child]
+        left_package, right_package = (
+            load_package(nodes_dir / child, child, plan.node_to_hal[child],
+                         include_occurrences=not config.compact_ancestry)
+            for child in (step.left_child, step.right_child)
+        )
         parameters = _parameters(config, plan, identity)
         child_checksums = _child_manifest_checksums(step, left_package, right_package)
         if (
@@ -225,7 +224,7 @@ def run_tree(
             and step.node_id not in forced
             and _can_reuse(node_path, parameters, child_checksums, identity)
         ):
-            packages[step.node_id] = load_package(node_path, step.node_id, step.hal_genome)
+            del left_package, right_package
             reused.append(step.node_id)
             continue
         stage_start = time.perf_counter()
@@ -242,7 +241,7 @@ def run_tree(
         profile_stages["native_edge_extraction"] += time.perf_counter() - stage_start
         _reconcile_checkpoint(step, plan, config, identity, node_path, left_package, right_package,
                               left_result, right_result, profile_stages)
-        packages[step.node_id] = load_package(node_path, step.node_id, step.hal_genome)
+        del left_package, right_package, left_result, right_result
         recomputed.append(step.node_id)
     _write_json_atomic(
         output / "run-summary.json",
@@ -317,6 +316,7 @@ def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package,
         profile=profile_stages if config.profile else None,
     )
     profile_stages["reconciliation_total"] += time.perf_counter() - stage_start
+    del left_runs, right_runs
     node_blocks = tuple(
         NodeBlock(
             block.block_id,
@@ -401,19 +401,23 @@ def _git_commit() -> str:
         return ""
 
 
-def load_package(path: str | Path, node_id: str, hal_genome: str, *, blocks_only=False) -> NodePackage:
+def load_package(path: str | Path, node_id: str, hal_genome: str, *, blocks_only=False,
+                 include_occurrences=True) -> NodePackage:
+    """Validate a checkpoint and load the tables required by its consumer."""
     package_path = Path(path)
     if not (package_path / "COMPLETE").exists():
         raise CheckpointError(f"incomplete checkpoint: {package_path}")
-    blocks = tuple(read_node_blocks(package_path / "blocks.tsv"))
+    blocks = tuple(iter_node_blocks(package_path / "blocks.tsv"))
     manifest = json.loads((package_path / "manifest.json").read_text(encoding="utf-8"))
     _validate_output_checksums(package_path, manifest)
     if blocks_only:
         return NodePackage(node_id, hal_genome, package_path, blocks, (), (), manifest)
-    node_occurrences = tuple(read_node_occurrences(package_path / "node_occurrences.tsv"))
-    leaf_occurrences = tuple(read_leaf_occurrences(package_path / "leaf_occurrences.tsv"))
+    node_occurrences, leaf_occurrences = (), ()
+    if include_occurrences:
+        node_occurrences = tuple(iter_node_occurrences(package_path / "node_occurrences.tsv"))
+        leaf_occurrences = tuple(iter_leaf_occurrences(package_path / "leaf_occurrences.tsv"))
     edge_path = package_path / "parent_edge_runs.tsv"
-    edge_runs = tuple(read_edge_mapping_runs(edge_path)) if edge_path.exists() else ()
+    edge_runs = tuple(iter_edge_mapping_runs(edge_path)) if edge_path.exists() else ()
     return NodePackage(node_id, hal_genome, package_path, blocks, node_occurrences, leaf_occurrences, manifest, edge_runs)
 
 
@@ -697,10 +701,16 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
 
 
 def _normalized_runs_checksum(runs: Iterable[EdgeMappingRun]) -> str:
-    payload = [asdict(run) for run in sorted(runs, key=lambda row: (
+    ordered = sorted(runs, key=lambda row: (
         row.child_node, row.child_block_id, row.child_occurrence_id, row.source_anchor_id,
-    ))]
-    return hashlib.sha256((json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
+    ))
+    digest = hashlib.sha256(b"[")
+    for index, run in enumerate(ordered):
+        if index:
+            digest.update(b",")
+        digest.update(json.dumps(asdict(run), sort_keys=True, separators=(",", ":")).encode())
+    digest.update(b"]\n")
+    return digest.hexdigest()
 
 
 def _init_halsynteny_leaf_packages(plan, output_dir, identity, config, initializer, resume):
@@ -880,8 +890,8 @@ def _write_internal_checkpoint(
         "conflicts.tsv": lambda p: write_conflicts(p, result.conflicts),
         "merge_decisions.tsv": lambda p: write_merge_decisions(p, result.merge_decisions),
         "close_unmerged_pairs.tsv": lambda p: write_merge_decisions(
-            p, tuple(d for d in result.merge_decisions if not d.can_merge and d.parent_gap <= close_unmerged_threshold
-                     and "different_parent_chromosome" not in d.rejection_reasons)
+            p, (d for d in result.merge_decisions if not d.can_merge and d.parent_gap <= close_unmerged_threshold
+                and "different_parent_chromosome" not in d.rejection_reasons)
         ),
         "left_edge_runs.tsv": lambda p: write_edge_mapping_runs(p, left_runs),
         "right_edge_runs.tsv": lambda p: write_edge_mapping_runs(p, right_runs),
@@ -932,9 +942,10 @@ def _write_checkpoint_files(path: Path, writers: dict[str, object], manifest: di
 
 
 def _write_boundary_events(path: Path, blocks: tuple[NodeBlock, ...]) -> None:
-    lines = ["block_id\tnode\tchrom\tstart\tend"]
-    lines.extend(f"{block.block_id}\t{block.node}\t{block.chrom}\t{block.start}\t{block.end}" for block in blocks)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write("block_id\tnode\tchrom\tstart\tend\n")
+        stream.writelines(f"{block.block_id}\t{block.node}\t{block.chrom}\t{block.start}\t{block.end}\n"
+                          for block in blocks)
 
 
 def _manifest(
@@ -1111,8 +1122,8 @@ def _can_reuse_halsynteny_leaf(
     _validate_output_checksums(path, manifest)
     raw_path = path / "raw_halsynteny.psl"
     runs_path = path / "parent_edge_runs.tsv"
-    raw_sha = hashlib.sha256(raw_path.read_bytes()).hexdigest()
-    normalized_sha = _normalized_runs_checksum(read_edge_mapping_runs(runs_path))
+    raw_sha = sha256_file(raw_path)
+    normalized_sha = _normalized_runs_checksum(iter_edge_mapping_runs(runs_path))
     if raw_sha != manifest.get("raw_psl_sha256") or normalized_sha != manifest.get("normalized_mapping_sha256"):
         raise CheckpointError(f"stale checkpoint mapping identity for {path}")
     return True
@@ -1186,7 +1197,7 @@ def _build_extractor(config: RunTreeConfig, cache_dir: str | Path | None = None)
 def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_summary(tmp, payload)
     tmp.replace(path)
 
 

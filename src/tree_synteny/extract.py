@@ -76,8 +76,11 @@ def parse_halsynteny_psl(
 
 def parse_halsynteny_rows(text: str, *, oriented_arrays: bool = False) -> list[dict[str, object]]:
     """Decode paired forward-coordinate components from saved halSynteny PSL."""
-    rows: list[dict[str, object]] = []
-    for line_number, raw in enumerate(text.splitlines(), start=1):
+    return list(iter_halsynteny_rows(text.splitlines(), oriented_arrays=oriented_arrays))
+
+
+def iter_halsynteny_rows(lines: Iterable[str], *, oriented_arrays: bool = False) -> Iterable[dict[str, object]]:
+    for line_number, raw in enumerate(lines, start=1):
         stripped = raw.strip()
         if not stripped or stripped.startswith(("psLayout", "match", "---")):
             continue
@@ -148,10 +151,10 @@ def parse_halsynteny_rows(text: str, *, oriented_arrays: bool = False) -> list[d
             raise ExtractionError(f"halSynteny PSL line {line_number}: query extrema disagree with qStart/qEnd")
         if (min(a[0] for a in t_intervals), max(a[1] for a in t_intervals)) != (tstart, tend):
             raise ExtractionError(f"halSynteny PSL line {line_number}: target extrema disagree with tStart/tEnd")
-        rows.append({"fields": tuple(fields), "qkey": (fields[9], qsize, tuple(q_intervals)),
-                     "qname": fields[9], "tname": fields[13], "q_intervals": tuple(q_intervals),
-                     "t_intervals": tuple(t_intervals), "strand": "+" if qstrand == tstrand else "-"})
-    return rows
+        query_intervals = tuple(q_intervals)
+        yield {"fields": tuple(fields), "qkey": (fields[9], qsize, query_intervals),
+               "qname": fields[9], "tname": fields[13], "q_intervals": query_intervals,
+               "t_intervals": tuple(t_intervals), "strand": "+" if qstrand == tstrand else "-"}
 
 
 def _leaf_blocks_from_rows(rows, child_node, parent_node, command):

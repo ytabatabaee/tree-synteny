@@ -5,8 +5,10 @@ from threading import Barrier, Lock
 
 import pytest
 
-from tree_synteny import workflow
+from tree_synteny import runner, workflow
 from tree_synteny.final_blocks import _rows, _table, export_final_blocks
+from tree_synteny.io import write_edge_mapping_runs, write_node_blocks
+from tree_synteny.models import EdgeMappingRun
 from tree_synteny.tree import build_traversal_plan
 from tree_synteny.workflow_config import Resource, Slurm
 
@@ -32,6 +34,30 @@ def test_terminal_and_ancestral_dependencies(tmp_path):
     assert chain["terminal-B"] == ("sequence-B", "sequence-inner")
     assert chain["sequence-inner"] == ()
     assert chain["project-inner"] == ("reconcile-inner",)
+
+
+def test_compact_workflow_loads_only_required_checkpoint_tables(tmp_path, monkeypatch):
+    identity = {"test_run": True}
+    folder = tmp_path / "nodes" / "A"
+    edge = EdgeMappingRun("A", "block", "copy", "chr", 0, 10, "inner", "chr", 10, 20,
+                          "+", "1", "unique", "anchor")
+    runner._write_checkpoint_files(folder, {
+        "blocks.tsv": lambda dest: write_node_blocks(dest, ()),
+        "parent_edge_runs.tsv": lambda dest: write_edge_mapping_runs(dest, (edge,)),
+        "node_occurrences.tsv": lambda dest: dest.write_text("already validated\n"),
+        "leaf_occurrences.tsv": lambda dest: dest.write_text("already validated\n"),
+    }, {"run_identity": identity})
+
+    def unnecessary_reader(_):
+        pytest.fail("compact workflow decoded an unused occurrence table")
+
+    monkeypatch.setattr(runner, "iter_node_occurrences", unnecessary_reader)
+    monkeypatch.setattr(runner, "iter_leaf_occurrences", unnecessary_reader)
+    assert workflow._load_node(tmp_path, "A", identity, terminal_runs=True).parent_edge_runs == (edge,)
+    assert workflow._load_node(tmp_path, "A", identity).parent_edge_runs == ()
+    (folder / "leaf_occurrences.tsv").write_text("changed\n")
+    with pytest.raises(runner.CheckpointError, match="checksum mismatch"):
+        workflow._load_node(tmp_path, "A", identity, terminal_runs=True)
 
 
 def test_local_starts_independent_jobs_and_waits_for_dependencies(tmp_path, monkeypatch):

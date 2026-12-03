@@ -5,13 +5,13 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 
-from .extract import EdgeExtractionResult, ExtractionError, _IntervalIndex, parse_halsynteny_rows
-from .io import read_edge_mapping_runs
+from .extract import EdgeExtractionResult, ExtractionError, _IntervalIndex, iter_halsynteny_rows
+from .io import iter_edge_mapping_runs
 from .models import EdgeMappingRun, UnmappedEdgeEvidence
 from .projection import source_occurrence, union_intervals
 from .utils import compatible_copies, effective_status, project_interval, sha256_file
@@ -79,11 +79,14 @@ class _SearchComponent:
 
 def _psl_blocks(path):
     with _open(path) as handle:
-        yield from psl_blocks_from_text(handle.read(), str(path))
+        yield from _psl_blocks_from_rows(iter_halsynteny_rows(handle, oriented_arrays=True), str(path))
 
 
 def psl_blocks_from_text(text, source):
-    rows = parse_halsynteny_rows(text, oriented_arrays=True)
+    yield from _psl_blocks_from_rows(iter_halsynteny_rows(text.splitlines(), oriented_arrays=True), source)
+
+
+def _psl_blocks_from_rows(rows, source):
     groups = defaultdict(lambda: defaultdict(set))
     for row in rows:
         pairs = tuple(sorted((PairedComponent(row["qname"], q0, q1, row["tname"], t0, t1,
@@ -102,8 +105,9 @@ def psl_blocks_from_text(text, source):
         yield SuppliedBlock(block_id, stable_id("occurrence-", block_id), records)
 
 
-def _read_chains(path):
+def _read_chains(path, needed):
     chains = {}
+    seen = set()
     with _open(path) as stream:
         for raw in stream:
             if not raw.strip() or raw.lstrip().startswith("#"):
@@ -113,9 +117,11 @@ def _read_chains(path):
                 raise ExtractionError(f"{path}: invalid chain header")
             _, _, target, tsize, ts, t0, t1, query, qsize, qs, q0, q1, chain_id = parts
             tsize, t0, t1, qsize, q0, q1 = map(int, (tsize, t0, t1, qsize, q0, q1))
-            if (ts != "+" or qs not in {"+", "-"} or chain_id in chains
+            if (ts != "+" or qs not in {"+", "-"} or chain_id in seen
                     or not (0 <= q0 < q1 <= qsize and 0 <= t0 < t1 <= tsize)):
                 raise ExtractionError(f"{path}: invalid coordinates or strand for chain {chain_id}")
+            seen.add(chain_id)
+            keep = chain_id in needed
             q, t = q0, t0
             pairs = []
             for block in stream:
@@ -123,22 +129,27 @@ def _read_chains(path):
                 if len(values) not in {1, 3} or values[0] <= 0 or min(values) < 0:
                     raise ExtractionError(f"{path}: malformed component in chain {chain_id}")
                 size = values[0]
-                forward_q = q if qs == "+" else qsize - q - size
-                pairs.append(PairedComponent(query, forward_q, forward_q + size, target, t, t + size, qs))
+                if keep:
+                    forward_q = q if qs == "+" else qsize - q - size
+                    pairs.append(PairedComponent(query, forward_q, forward_q + size, target, t, t + size, qs))
                 q, t = q + size, t + size
                 if len(values) == 1:
                     break
                 t, q = t + values[1], q + values[2]
             if (q, t) != (q1, t1):
                 raise ExtractionError(f"{path}: components disagree with chain {chain_id} endpoints")
-            chains[chain_id] = (qsize, tsize, pairs)
+            if keep:
+                chains[chain_id] = (qsize, tsize, pairs)
     return chains
 
 
 def _net_blocks(chain_path, path, side):
     if side not in {"query", "target"}:
         raise ValueError("net side must be query or target")
-    chains = _read_chains(chain_path)
+    with _open(path) as stream:
+        needs = Counter(dict(zip(fields[7::2], fields[8::2], strict=True))["id"]
+                        for raw in stream if (fields := raw.split()) and fields[0] == "fill")
+    chains = _read_chains(chain_path, needs)
     axis = "child" if side == "query" else "parent"
     parents = []
     name = None
@@ -177,6 +188,9 @@ def _net_blocks(chain_path, path, side):
             attributes = dict(zip(fields[7::2], fields[8::2], strict=True))
             chain_id = attributes["id"]
             qsize, tsize, chain = chains[chain_id]
+            needs[chain_id] -= 1
+            if not needs[chain_id]:
+                del chains[chain_id]
             source = chain[0]
             other = "parent" if axis == "child" else "child"
             if (name != getattr(source, axis + "_chrom") or fields[3] != getattr(source, other + "_chrom")
@@ -215,33 +229,31 @@ def block_runs(blocks, child, parent):
                 )
 
 
+def read_block_source(spec, base):
+    """Load the blocks and resolved source files for a PSL or ChainNet result."""
+    path = (base / spec["path"]).resolve()
+    if spec["format"] == "psl":
+        return tuple(_psl_blocks(path)), (path,)
+    if spec["format"] == "chain-net":
+        chains = (base / spec["chains"]).resolve()
+        return tuple(_net_blocks(chains, path, spec.get("net_side", "query"))), (path, chains)
+    raise ValueError(f"unknown supplied block format {spec['format']!r}")
+
+
 def read_source(spec, base, child, parent):
     """Return supplied blocks, exact runs, and the source files used."""
-    def locate(key):
-        return (base / spec[key]).resolve()
-
-    kind = spec["format"]
-    if kind == "edge-tsv":
+    if spec["format"] == "edge-tsv":
         if "paths" in spec:
             if "path" in spec or not isinstance(spec["paths"], list) or not spec["paths"]:
                 raise ValueError("edge-tsv descriptor requires one path or a nonempty paths list")
             paths = tuple((base / filename).resolve() for filename in spec["paths"])
         else:
-            paths = (locate("path"),)
-        runs = tuple(run for path in paths for run in read_edge_mapping_runs(path))
+            paths = ((base / spec["path"]).resolve(),)
+        runs = tuple(run for path in paths for run in iter_edge_mapping_runs(path))
         if any((row.child_node, row.parent_node) != (child, parent) for row in runs):
             raise ValueError(f"saved edge {child}->{parent}: rows belong to a different edge")
         return (), runs, paths
-    path = locate("path")
-    if kind == "psl":
-        blocks = tuple(_psl_blocks(path))
-        files = (path,)
-    elif kind == "chain-net":
-        chains = locate("chains")
-        blocks = tuple(_net_blocks(chains, path, spec.get("net_side", "query")))
-        files = (path, chains)
-    else:
-        raise ValueError(f"unknown saved mapping format: {kind}")
+    blocks, files = read_block_source(spec, base)
     return blocks, tuple(block_runs(blocks, child, parent)), files
 
 
