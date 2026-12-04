@@ -18,6 +18,8 @@ Both ancestry modes use immediate reconciliation links. Explicit checkpoints als
 
 The finalized `downward/` package contains split lineage and breakpoint events per node, plus global family definitions, local pieces, exact edge support, unresolved hypotheses, and missing mappings. See [reconciliation outputs](RECONCILIATION.md) for table meanings.
 
+Compact finalization closes structural coordinates first, then closes the remaining eligibility boundaries. Each coordinate is visited once and carries one structural flag. Detailed output also tracks individual breakpoint origins for its event audit. Enable `TREE_SYNTENY_MEMORY_LOG=1` to see separate timings and memory measurements for boundary indexing and propagation.
+
 ## Checkpoint identity
 
 The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Resume validates the upward inputs and finalized outputs.

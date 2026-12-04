@@ -10,7 +10,12 @@ import pytest
 from tree_synteny.ancestry import get_descendant_occurrences
 from tree_synteny.block_inputs import normalize_edge_runs, read_source
 from tree_synteny.cli import main
-from tree_synteny.downward import close_boundary_partitions
+from tree_synteny.downward import (
+    _close_compact_boundary_partitions,
+    _structural_cuts,
+    close_boundary_partitions,
+    refine_tree,
+)
 from tree_synteny.families import export_descendants
 from tree_synteny.io import (
     read_leaf_occurrences,
@@ -515,6 +520,31 @@ def test_boundary_closure_on_a_second_accepted_copy_image():
     assert close_boundary_partitions(packages, {("P", "C"): uncertain}) == {"C": {}, "P": {}}
 
 
+def test_compact_closure_preserves_structural_and_eligibility_only_cuts():
+    packages = {
+        "C": SimpleNamespace(blocks=(NodeBlock("child", "C", "q", 0, 100),)),
+        "P": SimpleNamespace(blocks=(
+            NodeBlock("p1", "P", "p", 0, 50), NodeBlock("p2", "P", "p", 50, 100),
+            NodeBlock("p3", "P", "p", 200, 300), NodeBlock("p4", "P", "p", 400, 500),
+        )),
+    }
+    edges = {("P", "C"): (
+        edge("C", "child", "P", 0, 100, 0, copy="known1", occurrence="track1"),
+        edge("C", "child", "P", 0, 100, 200, strand="-", copy="known2", occurrence="track2"),
+        edge("C", "child", "P", 0, 100, 400, copy="", status="ambiguous", hypothesis="unknown"),
+    )}
+    # Position 50 also arrives from a structural endpoint through the first copy.
+    eligibility = (("child", "q", 25), ("child", "q", 50))
+    cuts, origins = close_boundary_partitions(
+        packages, edges, with_origins=True, eligibility_cuts={"C": iter(eligibility)},
+    )
+    compact, structural = _close_compact_boundary_partitions(packages, edges, {"C": iter(eligibility)})
+    assert cuts == compact == {"C": {"child": {25, 50}}, "P": {"p1": {25}, "p3": {250, 275}}}
+    assert structural == {"C": {"child": {50}}, "P": {"p3": {250}}}
+    assert {node: {block: points for block, points in by_block.items() if points}
+            for node, by_block in _structural_cuts(packages, cuts, origins).items()} == structural
+
+
 @pytest.mark.parametrize("hypothesis", ["", "alternative"])
 def test_multilevel_saved_coordinates_family_identity_and_compact_parity(tmp_path, hypothesis):
     tree, node_map = tmp_path / "tree", tmp_path / "nodes"
@@ -569,6 +599,13 @@ def test_multilevel_saved_coordinates_family_identity_and_compact_parity(tmp_pat
         snapshot = {name: (downward / name).read_bytes() for name in ("families.tsv", "pieces.tsv")}
         run_tree(**args, config=replace(config, resume=True))
         assert snapshot == {name: (downward / name).read_bytes() for name in snapshot}
+        if compact:
+            exact = {path.relative_to(downward): path.read_bytes() for path in downward.rglob("*")
+                     if path.is_file() and path.name not in {"breakpoints.json", "manifest.json"}}
+            refine_tree(**{key: args[key] for key in ("tree_path", "node_map_path", "output_dir")},
+                        compact_output=True)
+            assert not any(downward.rglob("breakpoints.json"))
+            assert exact == {name: (downward / name).read_bytes() for name in exact}
         payloads.append((snapshot, export.read_bytes()))
         root = read_node_blocks(downward / "nodes/P/blocks.tsv")
         lazy = [r for block in root for r in get_descendant_occurrences(out, "P", block.block_id)]

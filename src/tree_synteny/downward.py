@@ -13,6 +13,7 @@ from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
 from textwrap import indent
+from time import perf_counter
 
 from .io import (
     iter_edge_mapping_runs,
@@ -27,6 +28,7 @@ from .io import (
     write_node_statistics,
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
+from .models import EdgeMappingRun
 from .projection import index_issues
 from .utils import accepted_mapping, log_memory_phase, project_interval, sha256_file
 
@@ -313,7 +315,13 @@ def _project(parent, child, runs, boundaries, *, local_evidence=None):
 
 def _boundary_origins(parent, pieces, origins):
     points = {(b.chrom, point) for b in pieces for point in (b.start, b.end)}
+    compact_origin = ({"ambiguous": False},)
     for chrom, point in sorted(points):
+        if origins is None:
+            # Every piece boundary was reached by closure. Its seed identities
+            # do not affect the compact projection summary.
+            yield (chrom, point), compact_origin
+            continue
         yield (chrom, point), [
             {"origin_node": node, "origin_block": block, "origin_chrom": source_chrom,
              "origin_coordinate": coordinate, "ambiguous": False}
@@ -401,65 +409,146 @@ class _BoundaryInterval:
     start: int
     end: int
     block_id: str
-    payload: object
 
 
-def close_boundary_partitions(packages, edges, *, with_origins=False, eligibility_cuts=None):
-    """Propagate cuts in both directions until every accepted image is present."""
+@dataclass(frozen=True, slots=True)
+class _BoundaryLink:
+    start: int
+    end: int
+    run: EdgeMappingRun
+    from_child: bool
+
+    @property
+    def block_id(self):
+        return self.run.source_anchor_id
+
+
+def _boundary_indexes(packages, edges):
     from .extract import _IntervalIndex
 
-    blocks, links, points = defaultdict(list), defaultdict(list), defaultdict(set)
-    origins = defaultdict(set)
+    started = perf_counter()
+    _memory_log("indexing boundary blocks")
+    blocks = defaultdict(list)
     for node, package in packages.items():
         for block in package.blocks:
-            key = node, block.chrom
-            blocks[key].append(_BoundaryInterval(block.start, block.end + 1, block.block_id, block))
-            for point in (block.start, block.end):
-                points[key].add(point)
-                origins[key, point].add((node, block.block_id, block.chrom, point))
-        for block_id, chrom, point in (eligibility_cuts or {}).get(node, ()):
-            key = node, chrom
-            points[key].add(point)
-            origins[key, point].add((node, block_id, chrom, point))
+            blocks[node, block.chrom].append(_BoundaryInterval(block.start, block.end + 1, block.block_id))
+    block_idx = {key: _IntervalIndex(blocks.pop(key)) for key in tuple(blocks)}
+    _memory_log("indexed boundary blocks", started=started)
+
+    started = perf_counter()
+    _memory_log("indexing accepted boundary mappings")
+    links = defaultdict(list)
     for runs in edges.values():
         for run in runs:
             if not accepted_mapping(run):
                 continue
-            for side in ("child", "parent"):
-                key = getattr(run, side + "_node"), getattr(run, side + "_chrom")
-                links[key].append(_BoundaryInterval(
-                    getattr(run, side + "_start"), getattr(run, side + "_end") + 1,
-                    run.source_anchor_id, (run, side)
-                ))
-    block_idx = {key: _IntervalIndex(rows) for key, rows in blocks.items()}
-    link_idx = {key: _IntervalIndex(rows) for key, rows in links.items()}
+            links[run.child_node, run.child_chrom].append(
+                _BoundaryLink(run.child_start, run.child_end + 1, run, True),
+            )
+            links[run.parent_node, run.parent_chrom].append(
+                _BoundaryLink(run.parent_start, run.parent_end + 1, run, False),
+            )
+    link_idx = {key: _IntervalIndex(links.pop(key)) for key in tuple(links)}
+    _memory_log("indexed accepted boundary mappings", started=started)
+    return block_idx, link_idx
+
+
+def _boundary_images(link_idx, key, point):
+    index = link_idx.get(key)
+    if index is None:
+        return
+    for link in index.query(point, point + 1):
+        run = link.run
+        if link.from_child:
+            target, start = (run.parent_node, run.parent_chrom), run.parent_start
+        else:
+            target, start = (run.child_node, run.child_chrom), run.child_start
+        image, _ = project_interval(point, point, link.start, link.end - 1, start, run.strand)
+        yield target, image
+
+
+def _boundary_seeds(packages, eligibility_cuts, *, structural):
+    for node, package in packages.items():
+        if structural:
+            for block in package.blocks:
+                yield (node, block.chrom), block.block_id, block.start
+                yield (node, block.chrom), block.block_id, block.end
+        else:
+            for block_id, chrom, point in eligibility_cuts.get(node, ()):
+                yield (node, chrom), block_id, point
+
+
+def _interior_cuts(block_idx, points):
+    for key, positions in points.items():
+        for point in positions:
+            for item in block_idx[key].query(point, point + 1):
+                if item.start < point < item.end - 1:
+                    yield key, item.block_id, point
+
+
+def close_boundary_partitions(packages, edges, *, with_origins=False, eligibility_cuts=None):
+    """Propagate cuts in both directions and retain their identities for detailed audits."""
+    block_idx, link_idx = _boundary_indexes(packages, edges)
+    started = perf_counter()
+    _memory_log("propagating detailed boundary origins")
+    points, origins = defaultdict(set), defaultdict(set)
+    for structural in (True, False):
+        for (node, chrom), block_id, point in _boundary_seeds(packages, eligibility_cuts or {}, structural=structural):
+            points[node, chrom].add(point)
+            origins[(node, chrom), point].add((node, block_id, chrom, point))
     pending = deque((key, point, origin) for (key, point), seed_origins in sorted(origins.items())
                     for origin in sorted(seed_origins))
     while pending:
         key, point, origin = pending.popleft()
-        index = link_idx.get(key)
-        if index is None:
-            continue
-        for item in index.query(point, point + 1):
-            run, side = item.payload
-            other = "parent" if side == "child" else "child"
-            target = getattr(run, other + "_node"), getattr(run, other + "_chrom")
-            if target not in block_idx:
-                continue
-            image, _ = project_interval(point, point, item.start, item.end - 1,
-                                        getattr(run, other + "_start"), run.strand)
-            if origin not in origins[target, image] and block_idx[target].query(image, image + 1):
+        for target, image in _boundary_images(link_idx, key, point):
+            if (target in block_idx and origin not in origins.get((target, image), ())
+                    and block_idx[target].query(image, image + 1)):
                 points[target].add(image)
                 origins[target, image].add(origin)
                 pending.append((target, image, origin))
 
     cuts = {node: defaultdict(set) for node in packages}
-    for (node, chrom), positions in sorted(points.items()):
-        for point in sorted(positions):
-            for item in block_idx[node, chrom].query(point, point + 1):
-                if item.start < point < item.end - 1:
-                    cuts[node][item.block_id].add(point)
+    for (node, _), block_id, point in _interior_cuts(block_idx, points):
+        cuts[node][block_id].add(point)
+    _memory_log("propagated detailed boundary origins", started=started)
     return (cuts, origins) if with_origins else cuts
+
+
+def _close_compact_boundary_partitions(packages, edges, eligibility_cuts):
+    """Track one mark per reached coordinate; structural reach takes precedence."""
+    block_idx, link_idx = _boundary_indexes(packages, edges)
+    reached = defaultdict(dict)
+    pending = []
+    # Close structural cuts first. Any route through an already reached
+    # structural coordinate has also reached all its images downstream.
+    for structural in (True, False):
+        label = "structural" if structural else "eligibility"
+        started = perf_counter()
+        _memory_log(f"propagating compact {label} boundaries")
+        for key, _, point in _boundary_seeds(packages, eligibility_cuts, structural=structural):
+            if point in reached[key]:
+                continue
+            reached[key][point] = structural
+            pending.append((key, point))
+            while pending:
+                current, coordinate = pending.pop()
+                for target, image in _boundary_images(link_idx, current, coordinate):
+                    target_index = block_idx.get(target)
+                    if (target_index is not None and image not in reached[target]
+                            and target_index.query(image, image + 1)):
+                        reached[target][image] = structural
+                        pending.append((target, image))
+        count = sum(len(positions) for positions in reached.values())
+        _memory_log(f"propagated compact {label} boundaries ({count:,} coordinates reached)", started=started)
+    del link_idx
+    _memory_log("materializing compact boundary cuts")
+    cuts = {node: defaultdict(set) for node in packages}
+    structural_cuts = {node: defaultdict(set) for node in packages}
+    for key, block_id, point in _interior_cuts(block_idx, reached):
+        cuts[key[0]][block_id].add(point)
+        if reached[key][point]:
+            structural_cuts[key[0]][block_id].add(point)
+    return cuts, structural_cuts
 
 
 def _structural_cuts(packages, cuts, origins):
@@ -503,8 +592,8 @@ def _write_json(path, value):
         stream.write("\n")
 
 
-def _memory_log(phase):
-    log_memory_phase("finalization", phase)
+def _memory_log(phase, *, started=None):
+    log_memory_phase("finalization", phase, started=started)
 
 
 def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False):
@@ -595,17 +684,23 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             _memory_log(f"loaded edge {child} → {step.node_id}")
     seeds = {node: local.eligibility_cuts(packages[node].blocks) for node, local in evidence.items()}
     _memory_log("starting boundary closure")
-    cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True, eligibility_cuts=seeds)
+    cut_origins = structural = None
+    if compact_output:
+        cuts, structural = _close_compact_boundary_partitions(packages, edges, seeds)
+    else:
+        cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True, eligibility_cuts=seeds)
+        if block_aware:
+            structural = _structural_cuts(packages, cuts, cut_origins)
     _memory_log("closed boundary partitions")
     refinements = {node: refine_blocks(package.blocks, cuts[node], local_evidence=evidence.get(node))
                    for node, package in packages.items()}
     coarse_refinements = None
     if block_aware:
-        structural = _structural_cuts(packages, cuts, cut_origins)
         coarse_refinements = {
             node: refine_blocks(package.blocks, structural[node], local_evidence=evidence[node])
             for node, package in packages.items()
         }
+    del structural
     _memory_log("built fine and coarse refinements")
     with TemporaryDirectory(prefix=".downward-events-", dir=output) as temporary:
         scratch = Path(temporary)
