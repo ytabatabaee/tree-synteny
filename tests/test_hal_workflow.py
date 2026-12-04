@@ -1,16 +1,18 @@
 """Exercise the workflow dependencies and exact root-anchored export."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Lock
 
 import pytest
 
 from tree_synteny import runner, workflow
+from tree_synteny.extract import EdgeExtractionResult
 from tree_synteny.final_blocks import _rows, _table, export_final_blocks
 from tree_synteny.io import write_edge_mapping_runs, write_node_blocks
 from tree_synteny.models import EdgeMappingRun
 from tree_synteny.tree import build_traversal_plan
-from tree_synteny.workflow_config import Resource, Slurm
+from tree_synteny.workflow_config import Resource, Slurm, load_config
 
 
 def make_plan(tmp_path):
@@ -58,6 +60,67 @@ def test_compact_workflow_loads_only_required_checkpoint_tables(tmp_path, monkey
     (folder / "leaf_occurrences.tsv").write_text("changed\n")
     with pytest.raises(runner.CheckpointError, match="checksum mismatch"):
         workflow._load_node(tmp_path, "A", identity, terminal_runs=True)
+
+
+def test_compact_output_preserves_finalized_blocks_and_reuses_exact_edges(tmp_path, monkeypatch):
+    hal = tmp_path / "test.hal"
+    hal.write_text("saved mappings fixture")
+    monkeypatch.setattr(workflow, "_tools", lambda names: {name: str(hal) for name in names})
+    monkeypatch.setattr(workflow, "_read_hal_tree", lambda *_: (
+        "((A:1,B:1)inner:1,C:1)root;", "A\tA\nB\tB\nC\tC\ninner\tinner\nroot\troot\n",
+    ))
+
+    def run_serial(output, tasks, _workers):
+        for task in tasks:
+            workflow.run_task(output, task.key)
+
+    def saved_terminal(work, _tools, _hal, leaf, _parent, _method, _cache):
+        source = tmp_path / f"{leaf}.psl"
+        fields = (100, 0, 0, 0, 0, 0, 0, 0, "++", f"{leaf}q", 1000, 10, 110,
+                  "p", 1000, 20, 120, 1, "100,", "10,", "20,")
+        source.write_text("\t".join(map(str, fields)) + "\n")
+        (work / "commands.jsonl").write_text("[]\n")
+        return {"format": "psl", "path": str(source)}
+
+    def saved_projection(_extractor, _package, child, parent, _child_genome, _parent_genome, blocks,
+                         *, block_aware, detailed_audit):
+        assert block_aware
+        rows = tuple(EdgeMappingRun(child, block.block_id, block.block_id, block.chrom,
+                                    block.start, block.end, parent, "p", block.start + 10, block.end + 10,
+                                    "+", "1", "unique", block.block_id) for block in blocks)
+        artifacts = (("raw.psl", "stored source mapping\n"),)
+        if detailed_audit:
+            artifacts += (("psl_provenance.json", "{}\n"), ("piecewise_statistics.json", "{}\n"))
+        return EdgeExtractionResult(rows, (), "hal-psl-piecewise", {}, (), (), artifacts)
+
+    monkeypatch.setattr(workflow, "run_local", run_serial)
+    monkeypatch.setattr(workflow, "extract_terminal", saved_terminal)
+    monkeypatch.setattr(workflow, "HalPslPiecewiseExtractor", lambda *_a, **_kw: None)
+    monkeypatch.setattr(workflow, "_extract_child_edge", saved_projection)
+
+    full, compact = tmp_path / "full", tmp_path / "compact"
+    for output in (full, compact):
+        settings = tmp_path / f"{output.name}.json"
+        settings.write_text(json.dumps({"output": {"mode": output.name}}))
+        cfg = load_config(settings)
+        workflow.run_hal(hal, output, cfg)
+        workflow.run_hal(hal, output, cfg, resume=True)
+
+    for package in ("downward", "final"):
+        assert (compact / package / "COMPLETE").is_file()
+        for path in (full / package).rglob("*"):
+            if path.is_file() and path.name not in {"breakpoints.json", "manifest.json"}:
+                assert (compact / path.relative_to(full)).read_bytes() == path.read_bytes()
+    assert any((full / "downward").rglob("breakpoints.json"))
+    assert not any((compact / "downward").rglob("breakpoints.json"))
+    assert not (compact / "nodes/inner/atomic_intervals.tsv").exists()
+    assert not (compact / "nodes/root/merge_decisions.tsv").exists()
+    assert not (compact / "projections/inner/psl_provenance.json").exists()
+    assert (compact / "projections/inner/raw.psl").is_file()
+    for source, dest in (("nodes/A/parent_edge_runs.tsv", "nodes/inner/left_edge_runs.tsv"),
+                         ("projections/inner/runs.tsv", "nodes/root/left_edge_runs.tsv")):
+        assert (compact / source).samefile(compact / dest)
+        assert (compact / dest).read_bytes() == (full / dest).read_bytes()
 
 
 def test_local_starts_independent_jobs_and_waits_for_dependencies(tmp_path, monkeypatch):

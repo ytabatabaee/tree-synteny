@@ -218,14 +218,14 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
 
     def extract(self, child_node_id: str, parent_node_id: str, child_hal_genome: str,
                 parent_hal_genome: str, child_blocks: Iterable[NodeBlock], *,
-                local_evidence=None) -> EdgeExtractionResult:
+                local_evidence=None, detailed_audit=True) -> EdgeExtractionResult:
         if self.parent_map.get(child_hal_genome) != parent_hal_genome:
             raise ExtractionError(f"not a direct HAL child-to-parent edge: {child_hal_genome}->{parent_hal_genome}")
         blocks = tuple(sorted(child_blocks, key=lambda b: (b.chrom, b.start, b.end, b.block_id)))
         if len({b.block_id for b in blocks}) != len(blocks) or any(b.node != child_node_id for b in blocks):
             raise ExtractionError("duplicate block IDs or blocks from a different child node")
         if not blocks:
-            return self._piecewise_result((), (), (), "", "", "", ())
+            return self._piecewise_result((), (), (), "", "", "", (), detailed_audit=detailed_audit)
 
         command = (self.hal_liftover, "--outPSLWithName", str(self.hal_path), child_hal_genome,
                    "child.bed", parent_hal_genome, "parent.psl")
@@ -415,7 +415,7 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
         statistics = {
             "denominator_definition": "one row per input NodeBlock; source bases are interval-union totals",
             "input_block_count": len(blocks), "raw_mapping_outcome_counts": raw_counts,
-            "effective_status_counts": effective_counts, "blocks": block_statistics,
+            "effective_status_counts": effective_counts,
             "raw_component_count": sum(int(row["raw_component_count"]) for row in block_statistics),
             "normalized_distinct_component_count": sum(int(row["normalized_distinct_component_count"]) for row in block_statistics),
             "distinct_geometric_projection_count": sum(int(row["distinct_geometric_projection_count"]) for row in block_statistics),
@@ -429,18 +429,25 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
             "orientation_boundary_count": sum(int(row["orientation_boundary_count"]) for row in block_statistics),
             "order_boundary_count": sum(int(row["order_boundary_count"]) for row in block_statistics),
         }
+        if detailed_audit:
+            statistics["blocks"] = block_statistics
         return self._piecewise_result(tuple(runs), tuple(unmapped), (command,), raw,
-                                      completed.stdout, completed.stderr, tuple(states), statistics)
+                                      completed.stdout, completed.stderr, tuple(states), statistics,
+                                      detailed_audit=detailed_audit)
 
-    def _piecewise_result(self, runs, unmapped, commands, raw, stdout, stderr, states, statistics=None):
-        provenance = {**self.identity(), "commands": commands, "warnings": [
-            "Source-disjoint PSL records are retained as mapping fragments; this does not establish biological synteny or copy correspondence."
-        ], "raw_psl_sha256": hashlib.sha256(raw.encode()).hexdigest(),
-            "block_states": [asdict(state) for state in states], "statistics": statistics or {}}
+    def _piecewise_result(self, runs, unmapped, commands, raw, stdout, stderr, states, statistics=None,
+                          *, detailed_audit=True):
+        artifacts = (("raw.psl", raw), ("stdout.txt", stdout), ("stderr.txt", stderr))
+        if detailed_audit:
+            provenance = {**self.identity(), "commands": commands, "warnings": [
+                "Source-disjoint PSL records are retained as mapping fragments; this does not establish biological synteny or copy correspondence."
+            ], "raw_psl_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                "block_states": [asdict(state) for state in states], "statistics": statistics or {}}
+            artifacts += (
+                ("piecewise_statistics.json", json.dumps(statistics or {}, sort_keys=True, indent=2) + "\n"),
+                ("psl_provenance.json", json.dumps(provenance, sort_keys=True, indent=2) + "\n"),
+            )
         return EdgeExtractionResult(tuple(sorted(runs, key=lambda r: (r.parent_chrom, r.parent_start,
             r.parent_end, r.child_block_id, r.source_anchor_id))), tuple(unmapped), PIECEWISE_BACKEND,
             self.tool_versions(), commands, ("PSL record count is not treated as mapping multiplicity",),
-            (("raw.psl", raw), ("stdout.txt", stdout), ("stderr.txt", stderr),
-             ("piecewise_statistics.json", json.dumps(statistics or {}, sort_keys=True, indent=2) + "\n"),
-             ("psl_provenance.json", json.dumps(provenance, sort_keys=True, indent=2) + "\n")),
-            states, statistics or {})
+            artifacts, states, statistics or {})

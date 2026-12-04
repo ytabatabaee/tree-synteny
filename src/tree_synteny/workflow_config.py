@@ -123,11 +123,21 @@ class Execution:
 
 
 @dataclass(frozen=True)
+class Output:
+    mode: str = "full"
+
+    def __post_init__(self):
+        if self.mode not in ("full", "compact"):
+            raise ValueError("output.mode must be full or compact")
+
+
+@dataclass(frozen=True)
 class WorkflowConfig:
     terminal: Terminal = field(default_factory=Terminal)
     reconciliation: Reconciliation = field(default_factory=Reconciliation)
     filters: Filters = field(default_factory=Filters)
     execution: Execution = field(default_factory=Execution)
+    output: Output = field(default_factory=Output)
 
     def science(self):
         return {k: asdict(getattr(self, k)) for k in ("terminal", "reconciliation", "filters")}
@@ -154,4 +164,5 @@ def load_config(path):
         Reconciliation(**_fields(raw.get("reconciliation", {}), Reconciliation)),
         Filters(**_fields(raw.get("filters", {}), Filters)),
         Execution(**exec_args, slurm=Slurm(**slurm_args)),
+        Output(**_fields(raw.get("output", {}), Output)),
     )

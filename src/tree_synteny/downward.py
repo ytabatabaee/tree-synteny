@@ -185,7 +185,8 @@ def _clip_runs(runs, pieces, lineage):
     return tuple(_iter_clipped_runs(runs, pieces, lineage))
 
 
-def _project_events(parent, child, runs, boundaries, local_evidence, cuts=None, ambiguous_cuts=None):
+def _project_events(parent, child, runs, boundaries, local_evidence, cuts=None, ambiguous_cuts=None,
+                    *, details=True):
     """Yield provenance in coordinate order using only the active overlapping runs."""
     blocks = {block.block_id: block for block in child.blocks}
     by_chrom = defaultdict(list)
@@ -225,6 +226,10 @@ def _project_events(parent, child, runs, boundaries, local_evidence, cuts=None, 
              else run.child_end - (point - run.parent_start))
             for run in active.values()
         ]
+        if not details:
+            # Summary counts depend on the outcome and ambiguity, not the
+            # number or identities of origins supporting that outcome.
+            origins = [{"ambiguous": flag} for flag in sorted({origin["ambiguous"] for origin in origins})]
         # Known copies are independent. Multiple projections within one unresolved
         # occurrence/copy retain every coordinate, never a selected representative.
         alternatives = defaultdict(set)
@@ -233,6 +238,10 @@ def _project_events(parent, child, runs, boundaries, local_evidence, cuts=None, 
                 (run.child_chrom, coordinate)
             )
         if not rows:
+            if not details:
+                if origins:
+                    yield {"parent_chrom": chrom, "parent_coordinate": point, "child_coordinate": None}
+                continue
             for origin in origins:
                 yield {
                     **origin,
@@ -264,21 +273,26 @@ def _project_events(parent, child, runs, boundaries, local_evidence, cuts=None, 
             )
             for origin in origins:
                 ambiguous = uncertain or origin["ambiguous"]
-                yield {
-                    **origin,
+                event = {
                     "ambiguous": ambiguous,
-                    "parent_node": parent.node_id,
-                    "parent_chrom": chrom,
-                    "parent_coordinate": point,
-                    "child_node": child.node_id,
                     "child_block_id": block.block_id,
-                    "child_chrom": run.child_chrom,
                     "child_coordinate": coordinate,
-                    "orientation": run.strand,
-                    "mapping_run": asdict(run),
                     "outcome": ("unresolved" if ambiguous else "already_present"
                                     if coordinate in (block.start, block.end) else "projected"),
                 }
+                if details:
+                    event = {
+                        **origin,
+                        **event,
+                        "parent_node": parent.node_id,
+                        "parent_chrom": chrom,
+                        "parent_coordinate": point,
+                        "child_node": child.node_id,
+                        "child_chrom": run.child_chrom,
+                        "orientation": run.strand,
+                        "mapping_run": asdict(run),
+                    }
+                yield event
                 if ambiguous and ambiguous_cuts is not None:
                     ambiguous_cuts.add((block.block_id, coordinate))
             if (
@@ -310,31 +324,16 @@ def _boundary_origins(parent, pieces, origins):
         ]
 
 
-def _write_breakpoint_audit(path, events):
-    """Write the sorted, deduplicated JSON array and count distinct requests."""
-    database = path.with_suffix(".sqlite")
+def _breakpoint_statistics(events):
     requests, unprojectable = {}, set()
-    with closing(sqlite3.connect(database)) as connection:
-        connection.execute("PRAGMA journal_mode = OFF")
-        connection.execute("PRAGMA synchronous = OFF")
-        connection.execute("PRAGMA cache_size = -32768")
-        connection.execute("CREATE TABLE events (key TEXT PRIMARY KEY) WITHOUT ROWID")
-        connection.executemany("INSERT OR IGNORE INTO events VALUES (?)", ((_key(e),) for e in events))
-        with path.open("w", encoding="utf-8") as stream:
-            separator = "["
-            for key, in connection.execute("SELECT key FROM events ORDER BY key"):
-                event = json.loads(key)
-                stream.write(separator + "\n" + indent(json.dumps(event, sort_keys=True, indent=2), "  "))
-                separator = ","
-                if event["child_coordinate"] is None:
-                    unprojectable.add((event["parent_chrom"], event["parent_coordinate"]))
-                else:
-                    request = event["child_block_id"], event["child_coordinate"]
-                    flags = (1 if event["outcome"] == "projected" else
-                             2 if event["outcome"] == "already_present" else 0)
-                    requests[request] = requests.get(request, 0) | flags | (4 if event["ambiguous"] else 0)
-            stream.write("[]\n" if separator == "[" else "\n]\n")
-    database.unlink()
+    for event in events:
+        if event["child_coordinate"] is None:
+            unprojectable.add((event["parent_chrom"], event["parent_coordinate"]))
+        else:
+            request = event["child_block_id"], event["child_coordinate"]
+            flags = (1 if event["outcome"] == "projected" else
+                     2 if event["outcome"] == "already_present" else 0)
+            requests[request] = requests.get(request, 0) | flags | (4 if event["ambiguous"] else 0)
     return {
         "projected_breakpoints": sum(bool(flags & 1) for flags in requests.values()),
         "already_present_breakpoints": sum(bool(flags & 2) for flags in requests.values()),
@@ -342,6 +341,30 @@ def _write_breakpoint_audit(path, events):
         "unprojectable_breakpoints": len(unprojectable),
         "distinct_projected_requests": len(requests),
     }
+
+
+def _write_breakpoint_audit(path, events):
+    """Write the sorted, deduplicated JSON array and count distinct requests."""
+    database = path.with_suffix(".sqlite")
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA journal_mode = OFF")
+        connection.execute("PRAGMA synchronous = OFF")
+        connection.execute("PRAGMA cache_size = -32768")
+        connection.execute("CREATE TABLE events (key TEXT PRIMARY KEY) WITHOUT ROWID")
+        connection.executemany("INSERT OR IGNORE INTO events VALUES (?)", ((_key(e),) for e in events))
+        def write_events():
+            with path.open("w", encoding="utf-8") as stream:
+                separator = "["
+                for key, in connection.execute("SELECT key FROM events ORDER BY key"):
+                    event = json.loads(key)
+                    stream.write(separator + "\n" + indent(json.dumps(event, sort_keys=True, indent=2), "  "))
+                    separator = ","
+                    yield event
+                stream.write("[]\n" if separator == "[" else "\n]\n")
+
+        counts = _breakpoint_statistics(write_events())
+    database.unlink()
+    return counts
 
 
 def _statistics(package, pieces, cuts, breakpoint_counts):
@@ -496,7 +519,7 @@ def _memory_log(phase):
         print(message, file=sys.stderr, flush=True)
 
 
-def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
+def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False):
     """Read upward checkpoints; atomically write an independent downward tree.
 
     Repeated execution always starts from immutable upward inputs, making both
@@ -549,6 +572,8 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
         "node_map_sha256": plan.node_map_sha256,
         "upward_manifests": input_checksums,
     }
+    if compact_output:
+        identity["output_mode"] = "compact"
     final = output / "downward"
     # Validate the entire existing tree before writing anything on resume.
     if resume and (final / "COMPLETE").exists():
@@ -598,13 +623,16 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
         scratch = Path(temporary)
         breakpoint_counts = {}
         for (parent, child), runs in edges.items():
-            _memory_log(f"writing breakpoint audit for {child}")
+            phase = "summarizing breakpoints" if compact_output else "writing breakpoint audit"
+            _memory_log(f"{phase} for {child}")
             boundaries = _boundary_origins(parent, refinements[parent][0], cut_origins)
-            events = _project_events(packages[parent], packages[child], runs, boundaries, evidence.get(child))
-            breakpoint_counts[child] = _write_breakpoint_audit(scratch / f"{child}.json", events)
-        breakpoint_counts[plan.root.node_id] = _write_breakpoint_audit(
-            scratch / f"{plan.root.node_id}.json", (),
-        )
+            events = _project_events(packages[parent], packages[child], runs, boundaries, evidence.get(child),
+                                     details=not compact_output)
+            breakpoint_counts[child] = (_breakpoint_statistics(events) if compact_output
+                                        else _write_breakpoint_audit(scratch / f"{child}.json", events))
+        root = plan.root.node_id
+        breakpoint_counts[root] = (_breakpoint_statistics(()) if compact_output
+                                   else _write_breakpoint_audit(scratch / f"{root}.json", ()))
         del cut_origins, evidence
 
         node_rows, writers = [], {}
@@ -621,7 +649,8 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False):
             prefix = f"nodes/{node}/"
             writers[prefix + "blocks.tsv"] = lambda p, rows=pieces: write_node_blocks(p, rows)
             writers.update(_occurrence_writers(prefix, package.path, pieces, lineage))
-            writers[prefix + "breakpoints.json"] = lambda p, source=scratch / f"{node}.json": source.replace(p)
+            if not compact_output:
+                writers[prefix + "breakpoints.json"] = lambda p, source=scratch / f"{node}.json": source.replace(p)
             for name, value in (("lineage.json", lineage), ("statistics.json", stats)):
                 writers[prefix + name] = lambda p, value=value: _write_json(p, value)
             for child in by_parent.get(node, ()):

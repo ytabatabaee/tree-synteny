@@ -177,6 +177,8 @@ def run_hal(hal, output_dir, config: WorkflowConfig, *, executor="local", resume
         plan = build_traversal_plan(tree, node_map)
         tasks = task_graph(plan, config.terminal.method)
         plan_payload = {"root": plan.root.node_id, "tasks": [asdict(task) | {"key": task.key} for task in tasks]}
+        if config.output.mode == "compact":
+            plan_payload["output"] = asdict(config.output)
         if dry_run:
             _write_json_atomic(output / "dry-run-plan.json", plan_payload)
             return plan_payload
@@ -278,8 +280,9 @@ def _outgoing(output, package, parent):
         manifest, method = package.manifest, package.manifest["terminal_method"]
         if manifest["parent_node"] != parent:
             raise CheckpointError(f"terminal mapping targets a different parent: {package.node_id}")
-        return EdgeExtractionResult(package.parent_edge_runs, (), method, {},
-                                    tuple(map(tuple, manifest["commands"])))
+        return (EdgeExtractionResult(package.parent_edge_runs, (), method, {},
+                                     tuple(map(tuple, manifest["commands"]))),
+                package.path / "parent_edge_runs.tsv")
     path = output / "projections" / package.node_id
     if not (path / "COMPLETE").is_file():
         raise CheckpointError(f"incomplete projection checkpoint: {path}")
@@ -293,12 +296,13 @@ def _outgoing(output, package, parent):
     block_states = payload.pop("block_states")
     if block_states is not None:
         block_states = tuple(EdgeBlockState(**row) for row in block_states)
+    source = path / "runs.tsv"
     return EdgeExtractionResult(
-        tuple(iter_edge_mapping_runs(path / "runs.tsv")), unmapped,
+        tuple(iter_edge_mapping_runs(source)), unmapped,
         payload["backend"], payload["tool_versions"], tuple(map(tuple, payload["commands"])),
         tuple(payload["warnings"]), (), block_states,
         payload["edge_statistics"],
-    )
+    ), source
 
 
 def _dependency(package):
@@ -313,7 +317,7 @@ def _load_node(output, node, identity, *, terminal_runs=False):
     return package
 
 
-def _save_project(output, identity, description, package, parent):
+def _save_project(output, identity, description, package, parent, *, compact_output=False):
     path = output / "projections" / package.node_id
     parameters = {"child_manifest": _dependency(package), "parent": parent}
     if _can_reuse(path, parameters, {}, identity):
@@ -325,7 +329,7 @@ def _save_project(output, identity, description, package, parent):
     )
     extracted = _extract_child_edge(
         extractor, package, package.node_id, parent, package.hal_genome, parent, package.blocks,
-        block_aware=True,
+        block_aware=True, detailed_audit=not compact_output,
     )
     payload = {name: getattr(extracted, name) for name in
                ("backend", "tool_versions", "commands", "warnings", "edge_statistics")}
@@ -338,7 +342,10 @@ def _save_project(output, identity, description, package, parent):
         "runs.tsv": lambda dest: write_edge_mapping_runs(dest, extracted.runs),
         "extraction.json": lambda dest: _write_json_atomic(dest, payload),
     })
-    _write_checkpoint_files(path, writers, _manifest_parameters(identity, parameters))
+    manifest = _manifest_parameters(identity, parameters)
+    if compact_output:
+        manifest["output_mode"] = "compact"
+    _write_checkpoint_files(path, writers, manifest)
 
 
 def _manifest_parameters(identity, parameters):
@@ -433,13 +440,14 @@ def run_task(directory, key):
         if (plan.tree_sha256, plan.node_map_sha256) != (identity["tree_sha256"], identity["node_map_sha256"]):
             raise CheckpointError("workflow tree or node map changed")
         config = _runtime(description["hal"], identity["science"])
+        compact_output = description.get("output", {}).get("mode") == "compact"
         if kind == "sequence":
             _sequence(output, Task(kind, node), description)
         elif kind == "terminal":
             _terminal(output, Task(kind, node), plan, description, parents[node])
         elif kind == "project":
             package = _load_node(output, node, identity)
-            _save_project(output, identity, description, package, parents[node])
+            _save_project(output, identity, description, package, parents[node], compact_output=compact_output)
         elif kind == "reconcile":
             step = next(step for step in plan.steps if step.node_id == node)
             ancestors = {item.node_id for item in plan.steps}
@@ -448,15 +456,19 @@ def run_task(directory, key):
             path = output / "nodes" / node
             if not _can_reuse(path, _parameters(config, plan, identity),
                               _child_manifest_checksums(step, left, right), identity):
+                left_result, left_source = _outgoing(output, left, node)
+                right_result, right_source = _outgoing(output, right, node)
                 _reconcile_checkpoint(
                     step, plan, config, identity, path, left, right,
-                    _outgoing(output, left, node), _outgoing(output, right, node), defaultdict(float),
+                    left_result, right_result, defaultdict(float),
+                    compact_output=compact_output, edge_sources=(left_source, right_source),
                 )
         elif kind == "finalize":
             from .downward import refine_tree
             from .final_blocks import export_final_blocks
 
-            refine_tree(tree_path=tree, node_map_path=node_map, output_dir=output, resume=True)
+            refine_tree(tree_path=tree, node_map_path=node_map, output_dir=output, resume=True,
+                        compact_output=compact_output)
             _write_tree_statistics(output, plan)
             export_final_blocks(output, plan, identity, identity["science"]["filters"])
         else:

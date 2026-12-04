@@ -28,6 +28,11 @@ Leaf packages contain `blocks.tsv`, `node_occurrences.tsv`,
 `provenance.json`, `summary.json`, `manifest.json`, and `COMPLETE` when
 `--leaf-init halsynteny` is selected.
 
+With [compact workflow output](HAL_WORKFLOW.md#output), node packages omit
+`atomic_intervals.tsv`, `provenance.tsv`, `conflicts.tsv`,
+`merge_decisions.tsv`, and `close_unmerged_pairs.tsv`. Edge tables may be
+hard links to the equivalent saved inputs. Treat checkpoint files as immutable.
+
 `blocks.tsv` stores `NodeBlock` rows in the current node's HAL coordinates.
 `node_occurrences.tsv` stores represented intervals in the current node.
 `leaf_occurrences.tsv` stores descendant extant intervals plus the current-node

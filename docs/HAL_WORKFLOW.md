@@ -37,7 +37,7 @@ The Slurm executor uses [`sbatch` success dependencies](https://slurm.schedmd.co
 
 Set `execution.workers` for local execution. Set `execution.slurm.partition` and `execution.slurm.account` when your site requires them. `execution.slurm.default` accepts `cpus`, `memory` (Slurm `--mem`), and `time` (Slurm `--time`). Override any of those fields under `terminal`, `sequence`, `project`, `reconcile`, or `finalize`. Each job requests one CPU unless configured otherwise. Genome-wide ChainNet and the global finalization stage have their own resource requests.
 
-After failed jobs have ended, use `--resume` with the same HAL and scientific settings. Completed checkpoints are reused after validation. You can change execution settings on resume. Use a fresh output directory when changing the terminal method, reconciliation, or filters.
+After failed jobs have ended, use `--resume` with the same HAL, scientific settings, and output mode. Completed checkpoints are reused after validation. You can change execution settings on resume. Use a fresh output directory when changing the terminal method, reconciliation, filters, or output mode.
 
 ## Terminal algorithms and filters
 
@@ -56,3 +56,17 @@ Filtering applies to the final export. `filters.min_anchor_span_bp` is the inclu
 A successful finalization writes `final/COMPLETE`, `final/summary.tsv`, and one `final/<HAL-genome>.blocks.tsv` for each leaf. Each row identifies a finalized root anchor and an exact leaf occurrence reached through accepted coarse links. Leaf coordinates are zero-based and half-open. The span can enclose gaps, and the aligned base count uses the union of the reached intervals.
 
 The unfiltered structural families, fine links, and uncertainty masks are available under `downward/`. Upward node statistics and checkpoint provenance are available under `nodes/` and `projections/`.
+
+Add this section to the configuration to reduce disk use:
+
+```json
+{
+  "output": {
+    "mode": "compact"
+  }
+}
+```
+
+Compact mode keeps the same final tables, structural families, uncertainty masks, raw alignments, and exact edge mappings. Reconciliation retains summary counts and skips the detailed atomic interval, provenance, conflict, and merge reports. Ancestral projection retains edge-level statistics and per-block states. Finalization retains breakpoint counts and skips the per-breakpoint JSON report.
+
+Where supported, reconciliation shares the saved edge mapping tables through hard links. On filesystems that disallow hard links, it copies the tables. Both modes validate checkpoint files on resume. Use the default mode, `full`, for tools that need the detailed audit tables or individual breakpoint events.

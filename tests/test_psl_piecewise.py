@@ -46,6 +46,19 @@ def test_source_disjoint_records_are_unique_fragments(tmp_path):
     assert len({run.component_id for run in result.runs}) == 2
 
 
+def test_summary_only_projection_keeps_components_states_and_counts(tmp_path):
+    raw = _psl("b", 0, 60, 100, 160) + "\n" + _psl("b", 40, 100, 300, 360) + "\n"
+    extractor = _extractor(tmp_path, raw)
+    blocks = (NodeBlock("b", "q", "chrQ", 0, 100),)
+    full = extractor.extract("q", "p", "Q", "P", blocks)
+    compact = extractor.extract("q", "p", "Q", "P", blocks, detailed_audit=False)
+    assert compact.runs == full.runs
+    assert compact.block_states == full.block_states
+    assert compact.edge_statistics == {key: value for key, value in full.edge_statistics.items() if key != "blocks"}
+    assert dict(compact.artifacts) == {key: value for key, value in full.artifacts
+                                       if key not in {"psl_provenance.json", "piecewise_statistics.json"}}
+
+
 def test_single_record_components_and_reverse_projection_are_exact(tmp_path):
     reverse = ("b\t40\t0\t0\t0\t0\t0\t0\t0\t+-\tchrQ\t200\t60\t100\t"
                "chrP\t500\t260\t300\t1\t40,\t60,\t200,\n")

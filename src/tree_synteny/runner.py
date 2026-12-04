@@ -12,6 +12,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
+from errno import EACCES, EMLINK, ENOSYS, EOPNOTSUPP, EPERM, EXDEV
 from pathlib import Path
 
 from . import __version__
@@ -279,7 +280,8 @@ def run_tree(
 
 
 def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package, right_package,
-                          left_result, right_result, profile_stages):
+                          left_result, right_result, profile_stages, *, compact_output=False,
+                          edge_sources=None):
     for_block_aware = config.reconciliation_policy == "block-aware"
     if for_block_aware:
         if config.backend in {"saved", "fake"}:
@@ -385,6 +387,8 @@ def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package,
         tuple((f"{side}_{name}", content) for side, extraction in (("left", left_result), ("right", right_result))
               for name, content in extraction.artifacts),
         compact_ancestry=config.compact_ancestry,
+        compact_output=compact_output,
+        edge_sources=edge_sources if for_block_aware and config.backend == "hal-psl-piecewise" else None,
     )
     profile_stages["checkpoint_serialization"] += time.perf_counter() - stage_start
 
@@ -548,6 +552,7 @@ def _init_leaf_packages_from_plan(
 
 def _extract_child_edge(
     extractor, package, child_node, parent_node, child_genome, parent_genome, blocks, *, block_aware=False,
+    detailed_audit=True,
 ):
     if (package.manifest.get("grouped_halsynteny") and package.parent_edge_runs
             and package.manifest.get("parent_node") == parent_node):
@@ -572,7 +577,8 @@ def _extract_child_edge(
 
         if isinstance(extractor, HalPslPiecewiseExtractor):
             return extractor.extract(child_node, parent_node, child_genome, parent_genome, blocks,
-                                     local_evidence=_checkpoint_local_evidence(package))
+                                     local_evidence=_checkpoint_local_evidence(package),
+                                     detailed_audit=detailed_audit)
     return extractor.extract(child_node_id=child_node, parent_node_id=parent_node, child_hal_genome=child_genome,
                              parent_hal_genome=parent_genome, child_blocks=blocks)
 
@@ -877,6 +883,9 @@ def _write_internal_checkpoint(
     close_unmerged_threshold: int = 1000,
     extraction_artifacts: tuple[tuple[str, str], ...] = (),
     compact_ancestry: bool = False,
+    *,
+    compact_output: bool = False,
+    edge_sources: tuple[Path, Path] | None = None,
 ) -> None:
     writers = {
         "blocks.tsv": lambda p: write_node_blocks(p, blocks),
@@ -885,20 +894,30 @@ def _write_internal_checkpoint(
         "parent_blocks.tsv": lambda p: write_parent_blocks(p, result.blocks),
         "final_parent_blocks.tsv": lambda p: write_parent_blocks(p, result.final_blocks),
         "ancestry_links.tsv": lambda p: write_reconciled_occurrences(p, result.occurrences),
-        "atomic_intervals.tsv": lambda p: write_atomic_intervals(p, result.atomic_intervals),
-        "provenance.tsv": lambda p: write_provenance(p, result.provenance),
-        "conflicts.tsv": lambda p: write_conflicts(p, result.conflicts),
-        "merge_decisions.tsv": lambda p: write_merge_decisions(p, result.merge_decisions),
-        "close_unmerged_pairs.tsv": lambda p: write_merge_decisions(
-            p, (d for d in result.merge_decisions if not d.can_merge and d.parent_gap <= close_unmerged_threshold
-                and "different_parent_chromosome" not in d.rejection_reasons)
-        ),
         "left_edge_runs.tsv": lambda p: write_edge_mapping_runs(p, left_runs),
         "right_edge_runs.tsv": lambda p: write_edge_mapping_runs(p, right_runs),
         "left_unmapped_edge_evidence.tsv": lambda p: write_unmapped_edge_evidence(p, left_unmapped),
         "right_unmapped_edge_evidence.tsv": lambda p: write_unmapped_edge_evidence(p, right_unmapped),
         "summary.json": lambda p: write_summary(p, {"version": __version__, "blocks": len(blocks), "leaf_occurrences": len(leaf_occurrences), "ancestry_links": len(result.occurrences), "compact_ancestry": compact_ancestry, "conflicts": len(result.conflicts), "unmapped_edge_evidence": len(left_unmapped) + len(right_unmapped), "node_statistics": result.statistics or {}, "merge_rejection_counts": (result.statistics or {}).get("merge_rejection_counts", {})}),
     }
+    if compact_output:
+        manifest = manifest | {"output_mode": "compact"}
+        if edge_sources is not None:
+            for side, source in zip(("left", "right"), edge_sources, strict=True):
+                writers[f"{side}_edge_runs.tsv"] = lambda p, source=source: _link_or_copy(source, p)
+        if result.blocks == result.final_blocks:
+            writers["final_parent_blocks.tsv"] = lambda p: _link_or_copy(p.with_name("parent_blocks.tsv"), p)
+    else:
+        writers.update({
+            "atomic_intervals.tsv": lambda p: write_atomic_intervals(p, result.atomic_intervals),
+            "provenance.tsv": lambda p: write_provenance(p, result.provenance),
+            "conflicts.tsv": lambda p: write_conflicts(p, result.conflicts),
+            "merge_decisions.tsv": lambda p: write_merge_decisions(p, result.merge_decisions),
+            "close_unmerged_pairs.tsv": lambda p: write_merge_decisions(
+                p, (d for d in result.merge_decisions if not d.can_merge and d.parent_gap <= close_unmerged_threshold
+                    and "different_parent_chromosome" not in d.rejection_reasons)
+            ),
+        })
     if manifest["parameters"]["reconciliation_policy"] == "block-aware":
         writers["parent_gaps.tsv"] = lambda p: write_parent_gaps(p, result.parent_gaps)
         writers["projection_segments.tsv"] = lambda p: write_projection_segments(p, result.projection_segments)
@@ -909,6 +928,16 @@ def _write_internal_checkpoint(
     writers.update({name: (lambda p, value=content: p.write_text(value, encoding="utf-8"))
                     for name, content in extraction_artifacts})
     _write_checkpoint_files(path, writers, manifest)
+
+
+def _link_or_copy(source: Path, dest: Path) -> None:
+    """Reuse an immutable checkpoint table where the filesystem supports hard links."""
+    try:
+        dest.hardlink_to(source)
+    except OSError as exc:
+        if exc.errno not in {EACCES, EMLINK, ENOSYS, EOPNOTSUPP, EPERM, EXDEV}:
+            raise
+        shutil.copyfile(source, dest)
 
 
 def _write_checkpoint_files(path: Path, writers: dict[str, object], manifest: dict[str, object]) -> None:

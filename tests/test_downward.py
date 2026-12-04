@@ -10,8 +10,11 @@ from test_tree_runner import write_pilot_inputs
 
 from tree_synteny.cli import main
 from tree_synteny.downward import (
+    _breakpoint_statistics,
     _clip_runs,
     _project,
+    _project_events,
+    _write_breakpoint_audit,
     downward_identity,
     refine_blocks,
     refine_tree,
@@ -156,6 +159,24 @@ def test_unaligned_gap_has_no_fabricated_child_coordinate():
     assert events[0]["outcome"] == "unprojectable"
     pieces, _ = refine_blocks((block(),), cuts)
     assert pieces == (block(),)
+
+
+def test_breakpoint_summary_preserves_mixed_outcomes_without_provenance(tmp_path):
+    parent = SimpleNamespace(node_id="parent")
+    child = SimpleNamespace(node_id="child", blocks=(block(),))
+    origins = [
+        {"origin_node": "root", "origin_block": identifier, "ambiguous": ambiguous}
+        for identifier, ambiguous in (("1", False), ("2", True), ("3", False))
+    ]
+    boundaries = [(('p', point), origins) for point in (0, 30, 100, 110)]
+    runs = (run(),)
+    full = _write_breakpoint_audit(tmp_path / "audit.json", _project_events(parent, child, runs, boundaries, None))
+    events = list(_project_events(parent, child, runs, boundaries, None, details=False))
+    assert all("mapping_run" not in event for event in events)
+    assert _breakpoint_statistics(events) == full == {
+        "projected_breakpoints": 1, "already_present_breakpoints": 2, "ambiguous_breakpoints": 3,
+        "unprojectable_breakpoints": 1, "distinct_projected_requests": 3,
+    }
 
 
 def test_interval_union_length_and_count_conservation():
