@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -252,13 +253,12 @@ def classify_source_mapping(block: AuditBlock, records: list[PSLRecord]) -> dict
     if not records:
         return _row(block, "unmapped", [], "no PSL mapping", leading=block.end - block.start)
     components = [component for record in records for component in record.components]
-    if any(component.q_name != block.chrom or component.q_start < block.start or component.q_end > block.end for component in components):
+    if not components_fit_source(block, components):
         return _row(block, "invalid_or_ambiguous", records, "PSL source interval does not match input", leading=block.end - block.start)
     source_intervals = [(component.q_start, component.q_end) for component in components]
     mapped = _union(source_intervals)
     leading, internal, trailing = _gaps(source_intervals, block.start, block.end)
-    record_intervals = [[(c.q_start, c.q_end) for c in record.components] for record in records]
-    overlap_records = any(_overlap(intervals) for intervals in _record_pairs(record_intervals))
+    overlap_records = _overlaps_between_records(records)
     disjoint_records = len(records) > 1 and not overlap_records
     jointly_collinear = _records_jointly_collinear(records)
     if len(records) > 1:
@@ -273,8 +273,24 @@ def classify_source_mapping(block: AuditBlock, records: list[PSLRecord]) -> dict
     return _row(block, classification, records, reason, overlap_records, disjoint_records, mapped, leading, internal, trailing, jointly_collinear)
 
 
-def _record_pairs(record_intervals: list[list[tuple[int, int]]]) -> list[tuple[tuple[int, int], tuple[int, int]]]:
-    return [(left, right) for index, lefts in enumerate(record_intervals) for rights in record_intervals[index + 1:] for left in lefts for right in rights]
+def components_fit_source(block: AuditBlock, components: Iterable[PSLComponent]) -> bool:
+    return all(c.q_name == block.chrom and block.start <= c.q_start and c.q_end <= block.end for c in components)
+
+
+def _overlaps_between_records(records: list[PSLRecord]) -> bool:
+    if len(records) < 2:
+        return False
+    intervals = sorted((c.q_start, c.q_end, index)
+                       for index, record in enumerate(records) for c in record.components)
+    furthest_end, previous_record = -1, -1
+    for start, end, record in intervals:
+        # Any earlier interval still active must belong to one record.
+        # Otherwise the scan would already have found a cross-record overlap.
+        if start < furthest_end and record != previous_record:
+            return True
+        if end > furthest_end:
+            furthest_end, previous_record = end, record
+    return False
 
 
 def _row(block: AuditBlock, classification: str, records: list[PSLRecord], reason: str, overlap_records: bool = False, disjoint_records: bool = False, mapped: int = 0, leading: int = 0, internal: int = 0, trailing: int = 0, jointly_collinear: bool = False) -> dict[str, str]:

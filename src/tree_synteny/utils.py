@@ -2,8 +2,31 @@
 
 from __future__ import annotations
 
+import os
+import resource
+import sys
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
+
+
+def log_memory_phase(stage: str, phase: str, *, started: float | None = None, children: bool = False) -> None:
+    if not os.environ.get("TREE_SYNTENY_MEMORY_LOG"):
+        return
+    scale = 2**30 if sys.platform == "darwin" else 2**20
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale
+    message = f"{stage} | {phase} | peak RSS {peak:.2f} GiB"
+    if started is not None:
+        message += f" | wall {perf_counter() - started:.2f}s"
+    if children:
+        peak_child = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / scale
+        message += f" | child process peak RSS {peak_child:.2f} GiB"
+    if (status := Path("/proc/self/status")).is_file():
+        for line in status.read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                message += f" | RSS {int(line.split()[1])/2**20:.2f} GiB"
+                break
+    print(message, file=sys.stderr, flush=True)
 
 
 def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:

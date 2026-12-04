@@ -2,14 +2,23 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import combinations, pairwise
+from random import Random
+from types import SimpleNamespace
 
 import pytest
 from test_psl_extract import fake_extractor
 
+from tree_synteny.audit import AuditBlock
 from tree_synteny.io import read_edge_mapping_runs, write_edge_mapping_runs
 from tree_synteny.models import NodeBlock
-from tree_synteny.psl_extract import HalPslPiecewiseExtractor
+from tree_synteny.psl_extract import (
+    HalPslPiecewiseExtractor,
+    _source_atom_statistics,
+    _target_reuse_intervals,
+)
 from tree_synteny.reconcile import ReconcileConfig, _Atom, merge_decision, reconcile_node
+from tree_synteny.source_diagnostic import classify_source_mapping, read_source_psl
 
 
 def _psl(block: str, q0: int, q1: int, t0: int, t1: int, strand: str = "++", target: str = "chrP") -> str:
@@ -60,6 +69,64 @@ def test_summary_only_projection_keeps_components_states_and_counts(tmp_path):
     assert compact.edge_statistics == {key: value for key, value in full.edge_statistics.items() if key != "blocks"}
     assert dict(compact.artifacts) == {key: value for key, value in full.artifacts
                                        if key not in {"psl_provenance.json", "piecewise_statistics.json"}}
+
+
+def test_many_components_across_disjoint_records(tmp_path):
+    count = 12_000
+    span = 2 * count
+    records = []
+    for start in (0, 1):
+        starts = range(start, span, 2)
+        fields = ["b", count, 0, 0, 0, count - 1, count - 1, count - 1, count - 1, "++",
+                  "chrQ", span, start, span - 1 + start, "chrP", span + 100, start + 100,
+                  span + 99 + start, count, "1," * count,
+                  "".join(f"{i}," for i in starts), "".join(f"{i + 100}," for i in starts)]
+        records.append("\t".join(map(str, fields)))
+    raw = "\n".join(records) + "\n"
+    path = tmp_path / "records.psl"
+    path.write_text(raw)
+    diagnostic = classify_source_mapping(AuditBlock("b", "chrQ", 0, span), read_source_psl(path)["b"])
+    assert diagnostic["records_have_disjoint_source_coverage"] == "true"
+    result = _extractor(tmp_path, raw).extract("q", "p", "Q", "P", (NodeBlock("b", "q", "chrQ", 0, span),))
+    stats = result.edge_statistics["blocks"][0]
+    assert stats["covered_source_bases"] == stats["uniquely_mapped_atom_count"] == span
+    assert stats["overlapping_alternative_atom_count"] == 0
+    assert len(result.runs) == span
+    assert all(run.child_start + 100 == run.parent_start and run.copy_id == "1" for run in result.runs)
+
+
+def test_interval_sweeps_match_pairwise_reference():
+    rng = Random(701)
+    block = SimpleNamespace(start=0, end=24)
+
+    def overlap(a_start, a_end, b_start, b_end):
+        return a_start < b_end and b_start < a_end
+
+    for _ in range(400):
+        components = []
+        for _ in range(rng.randrange(1, 18)):
+            start, width, target = rng.randrange(17), rng.randrange(1, 8), rng.randrange(12)
+            components.append(SimpleNamespace(q_start=start, q_end=start + width,
+                t_start=target, t_end=target + width, t_name=rng.choice(("p", "q")),
+                relative_orientation=rng.choice(("+", "-"))))
+        boundaries = sorted({block.start, block.end} | {p for c in components for p in (c.q_start, c.q_end)})
+        covered = unique = ambiguous = 0
+        for lo, hi in pairwise(boundaries):
+            placements = set()
+            for c in components:
+                if c.q_start <= lo and hi <= c.q_end:
+                    start = (c.t_start + lo - c.q_start if c.relative_orientation == "+"
+                             else c.t_end - hi + c.q_start)
+                    placements.add((c.t_name, c.relative_orientation, start, start + hi - lo))
+            covered += hi - lo if placements else 0
+            unique += len(placements) == 1
+            ambiguous += len(placements) > 1
+        expected_conflict = any(a.t_name == b.t_name
+            and overlap(a.t_start, a.t_end, b.t_start, b.t_end)
+            and not overlap(a.q_start, a.q_end, b.q_start, b.q_end)
+            for a, b in combinations(components, 2))
+        assert _source_atom_statistics(block, components) == (covered, len(boundaries) - 1, unique, ambiguous)
+        assert bool(_target_reuse_intervals(components)) == expected_conflict
 
 
 def test_single_record_components_and_reverse_projection_are_exact(tmp_path):

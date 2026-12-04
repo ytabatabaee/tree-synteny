@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
-import resource
 import sqlite3
-import sys
 from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
@@ -31,7 +28,7 @@ from .io import (
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import index_issues
-from .utils import accepted_mapping, project_interval, sha256_file
+from .utils import accepted_mapping, log_memory_phase, project_interval, sha256_file
 
 DOWNWARD_SCHEMA_VERSION = "7"
 DOWNWARD_POLICY_VERSION = "7"
@@ -507,16 +504,7 @@ def _write_json(path, value):
 
 
 def _memory_log(phase):
-    if os.environ.get("TREE_SYNTENY_MEMORY_LOG"):
-        scale = 2**30 if sys.platform == "darwin" else 2**20
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale
-        message = f"finalization | {phase} | peak RSS {peak:.2f} GiB"
-        if (status := Path("/proc/self/status")).is_file():
-            for line in status.read_text().splitlines():
-                if line.startswith("VmRSS:"):
-                    message += f" | RSS {int(line.split()[1])/2**20:.2f} GiB"
-                    break
-        print(message, file=sys.stderr, flush=True)
+    log_memory_phase("finalization", phase)
 
 
 def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False):

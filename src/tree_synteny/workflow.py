@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import mkdtemp
+from time import perf_counter
 
 from .block_inputs import block_runs, read_block_source
 from .extract import EdgeExtractionResult
@@ -52,7 +53,7 @@ from .runner import (
 )
 from .terminal_edges import CHAIN_TOOLS, extract_terminal, make_twobit
 from .tree import build_traversal_plan, parse_newick
-from .utils import sha256_file
+from .utils import log_memory_phase, sha256_file
 from .workflow_config import WorkflowConfig
 
 
@@ -348,7 +349,10 @@ def _save_project(output, identity, description, package, parent, *, compact_out
     manifest = _manifest_parameters(identity, parameters)
     if compact_output:
         manifest["output_mode"] = "compact"
+    log_memory_phase("projection", f"writing checkpoint with {len(extracted.runs):,} runs")
+    started = perf_counter()
     _write_checkpoint_files(path, writers, manifest)
+    log_memory_phase("projection", "published projection checkpoint", started=started)
 
 
 def _manifest_parameters(identity, parameters):
@@ -449,7 +453,10 @@ def run_task(directory, key):
         elif kind == "terminal":
             _terminal(output, Task(kind, node), plan, description, parents[node])
         elif kind == "project":
+            log_memory_phase("projection", f"validating saved input for {node}")
+            started = perf_counter()
             package = _load_node(output, node, identity)
+            log_memory_phase("projection", f"loaded {len(package.blocks):,} saved blocks", started=started)
             _save_project(output, identity, description, package, parents[node], compact_output=compact_output)
         elif kind == "reconcile":
             step = next(step for step in plan.steps if step.node_id == node)

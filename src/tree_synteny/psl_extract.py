@@ -8,15 +8,21 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import asdict, replace
-from itertools import pairwise
+from itertools import groupby, pairwise
 from pathlib import Path
+from time import perf_counter
 
 from .audit import AuditBlock
 from .extract import EdgeExtractionResult, ExtractionError, HalEdgeExtractor
 from .models import EdgeBlockState, EdgeMappingRun, NodeBlock, UnmappedEdgeEvidence
 from .projection import union_intervals
-from .source_diagnostic import PSL_PARSER_VERSION, classify_source_mapping, read_source_psl
-from .utils import effective_status, project_interval, sha256_file
+from .source_diagnostic import (
+    PSL_PARSER_VERSION,
+    classify_source_mapping,
+    components_fit_source,
+    read_source_psl,
+)
+from .utils import effective_status, log_memory_phase, project_interval, sha256_file
 
 BACKEND = "hal-psl-conservative"
 PSL_EDGE_SCHEMA_VERSION = "2"
@@ -183,47 +189,35 @@ def _component_key(component) -> tuple[object, ...]:
     )
 
 
-def _piece_projection(component, start: int, end: int) -> tuple[int, int]:
-    if component.relative_orientation == "+":
-        parent_start = component.t_start + (start - component.q_start)
-        parent_end = component.t_start + (end - component.q_start)
-    else:
-        parent_start = component.t_end - (end - component.q_start)
-        parent_end = component.t_end - (start - component.q_start)
-    if end - start != parent_end - parent_start:
-        raise ExtractionError("piecewise PSL projection is not length preserving")
-    return parent_start, parent_end
-
-
-def _source_atom_summary(components, block):
-    """Count placement alternatives and source coverage without rescanning every component."""
-    boundaries = sorted({block.start, block.end} | {
-        point for c in components for point in (max(block.start, c.q_start), min(block.end, c.q_end))
-    })
-    remaining = iter(components)
-    candidate = next(remaining, None)
-    active = []
-    covered = unique = alternatives = 0
-    source_disjoint = True
-    for start, end in pairwise(boundaries):
-        active = [c for c in active if c.q_end > start]
-        while candidate is not None and candidate.q_start <= start:
-            active.append(candidate)
-            candidate = next(remaining, None)
-        if not active:
-            continue
-        covered += end - start
-        if len(active) == 1:
-            unique += 1
-            continue
-        source_disjoint = False
-        projections = {(c.t_name, *_piece_projection(c, start, end), c.relative_orientation)
-                       for c in active}
-        if len(projections) == 1:
-            unique += 1
-        else:
-            alternatives += 1
-    return covered, len(boundaries) - 1, unique, alternatives, source_disjoint
+def _source_atom_statistics(block, components):
+    events = [(block.start, 0, ()), (block.end, 0, ())]
+    for c in components:
+        strand = c.relative_orientation
+        # Within a source atom, the orientation and offset uniquely identify
+        # projected coordinates on the same target sequence.
+        offset = c.t_start - c.q_start if strand == "+" else c.t_end + c.q_start
+        placement = (c.t_name, strand, offset)
+        events.extend(((c.q_start, 1, placement), (c.q_end, -1, placement)))
+    events.sort()
+    active = Counter()
+    previous = block.start
+    covered = atoms = unique = ambiguous = 0
+    for point, changes in groupby(events, key=lambda event: event[0]):
+        if point > previous:
+            atoms += 1
+            if active:
+                covered += point - previous
+                if len(active) == 1:
+                    unique += 1
+                else:
+                    ambiguous += 1
+        for _, delta, placement in changes:
+            if delta:
+                active[placement] += delta
+                if not active[placement]:
+                    del active[placement]
+        previous = point
+    return covered, atoms, unique, ambiguous
 
 
 def _target_reuse_intervals(components):
@@ -294,18 +288,26 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
 
         command = (self.hal_liftover, "--outPSLWithName", str(self.hal_path), child_hal_genome,
                    "child.bed", parent_hal_genome, "parent.psl")
+        command_json = json.dumps(command)
         with tempfile.TemporaryDirectory(prefix="hms-psl-piecewise-") as temp_name:
             temp = Path(temp_name)
             (temp / "child.bed").write_text("".join(
                 f"{b.chrom}\t{b.start}\t{b.end}\t{b.block_id}\t0\t+\n" for b in blocks), encoding="utf-8")
+            log_memory_phase("projection", f"starting HAL liftover for {len(blocks):,} blocks")
+            started = perf_counter()
             completed = subprocess.run(command, cwd=temp, check=False, capture_output=True, text=True)
             if completed.returncode:
                 raise ExtractionError(f"halLiftover PSL failed: {completed.stderr.strip() or completed.stdout.strip()}")
             path = temp / "parent.psl"
             if not path.is_file():
                 raise ExtractionError("halLiftover did not create parent.psl")
+            log_memory_phase("projection", f"HAL liftover wrote {path.stat().st_size:,} PSL bytes",
+                             started=started, children=True)
+            log_memory_phase("projection", "starting PSL parsing")
+            started = perf_counter()
             raw = path.read_text(encoding="utf-8")
             grouped = read_source_psl(path)
+            log_memory_phase("projection", f"parsed PSL for {len(grouped):,} source blocks", started=started)
         if set(grouped) - {b.block_id for b in blocks}:
             raise ExtractionError("halLiftover PSL returned unknown block IDs")
 
@@ -313,22 +315,27 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
         unmapped: list[UnmappedEdgeEvidence] = []
         states: list[EdgeBlockState] = []
         block_statistics: list[dict[str, object]] = []
-        command_json = json.dumps(command)
-        for block in blocks:
-            records = grouped.get(block.block_id, [])
+        log_memory_phase("projection", "starting overlap checks and exact mapping construction")
+        started = perf_counter()
+        overlap_seconds = 0.0
+        for block_index, block in enumerate(blocks, 1):
+            records = grouped.pop(block.block_id, ())
             raw_components = [component for record in records for component in record.components]
-            if any(c.q_name != block.chrom or c.q_start < block.start or c.q_end > block.end
-                   for c in raw_components):
+            if not components_fit_source(AuditBlock(block.block_id, block.chrom, block.start, block.end), raw_components):
                 raise ExtractionError(f"invalid PSL source identity/bounds for {block.block_id}")
             component_by_key = {}
             for component in raw_components:
                 component_by_key.setdefault(_component_key(component), component)
             components = [component_by_key[key] for key in sorted(component_by_key)]
-            mapped_bases, atom_count, unique_atoms, overlapping_atoms, source_disjoint = _source_atom_summary(
-                components, block,
-            )
+            if len(components) >= 50_000:
+                log_memory_phase("projection", f"checking {len(components):,} components in {block.block_id}")
+            overlap_start = perf_counter()
+            mapped_bases, atom_count, unique_atoms, overlapping_atoms = _source_atom_statistics(block, components)
             uncovered_bases = (block.end - block.start) - mapped_bases
             reuse_intervals = _target_reuse_intervals(components)
+            overlap_seconds += perf_counter() - overlap_start
+            # Components are in source order because the key starts with their source coordinates.
+            source_disjoint = all(a.q_end <= b.q_start for a, b in pairwise(components))
             chromosome_boundary_count = sum(
                 left.t_name != right.t_name
                 for left, right in pairwise(components)
@@ -445,9 +452,13 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
             if not components:
                 unmapped.append(UnmappedEdgeEvidence(child_node_id, parent_node_id, block.block_id,
                     block.chrom, block.start, block.end, "unaligned", "halLiftover PSL returned no mapped component",
-                    f"{child_node_id}:{block.block_id}:piecewise:unaligned", "halLiftover", json.dumps(command),
+                    f"{child_node_id}:{block.block_id}:piecewise:unaligned", "halLiftover", command_json,
                     state.raw_mapping_outcome, state.inherited_barrier_status, state.inherited_barrier_reason))
-                continue
+            if block_index % 1000 == 0:
+                log_memory_phase("projection", f"processed {block_index:,}/{len(blocks):,} blocks and {len(runs):,} runs",
+                                 started=started)
+        log_memory_phase("projection", f"processed all blocks; interval sweeps took {overlap_seconds:.2f}s",
+                         started=started)
         raw_counts = {status: sum(state.raw_mapping_outcome == status for state in states)
                       for status in ("unique", "ambiguous", "unaligned")}
         effective_counts = {status: sum(state.effective_status == status for state in states)

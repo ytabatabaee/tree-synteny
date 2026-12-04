@@ -33,7 +33,6 @@ from .io import (
     iter_node_blocks,
     iter_node_occurrences,
     read_leaf_seed_blocks,
-    read_node_blocks,
     write_atomic_intervals,
     write_conflicts,
     write_edge_mapping_runs,
@@ -66,7 +65,7 @@ from .reconcile import (
     reconcile_node,
 )
 from .tree import TraversalPlan, build_traversal_plan
-from .utils import effective_status, sha256_file
+from .utils import effective_status, log_memory_phase, sha256_file
 
 
 class CheckpointError(RuntimeError):
@@ -576,8 +575,12 @@ def _extract_child_edge(
         from .psl_extract import HalPslPiecewiseExtractor
 
         if isinstance(extractor, HalPslPiecewiseExtractor):
+            started = time.perf_counter()
+            log_memory_phase("projection", "loading and indexing local evidence")
+            evidence = _checkpoint_local_evidence(package)
+            log_memory_phase("projection", "indexed local evidence", started=started)
             return extractor.extract(child_node, parent_node, child_genome, parent_genome, blocks,
-                                     local_evidence=_checkpoint_local_evidence(package),
+                                     local_evidence=evidence,
                                      detailed_audit=detailed_audit)
     return extractor.extract(child_node_id=child_node, parent_node_id=parent_node, child_hal_genome=child_genome,
                              parent_hal_genome=parent_genome, child_blocks=blocks)
@@ -587,7 +590,7 @@ def _checkpoint_local_evidence(package):
     from .local_evidence import LocalEvidence
 
     evidence_path = package.path / "local_evidence.tsv"
-    return LocalEvidence(read_node_blocks(evidence_path) if evidence_path.exists() else ())
+    return LocalEvidence(iter_node_blocks(evidence_path) if evidence_path.exists() else ())
 
 
 def _inherit_saved_evidence(package, extraction):
