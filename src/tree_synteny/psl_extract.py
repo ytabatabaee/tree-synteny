@@ -5,7 +5,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import asdict, replace
 from itertools import pairwise
@@ -14,8 +14,9 @@ from pathlib import Path
 from .audit import AuditBlock
 from .extract import EdgeExtractionResult, ExtractionError, HalEdgeExtractor
 from .models import EdgeBlockState, EdgeMappingRun, NodeBlock, UnmappedEdgeEvidence
+from .projection import union_intervals
 from .source_diagnostic import PSL_PARSER_VERSION, classify_source_mapping, read_source_psl
-from .utils import effective_status, sha256_file
+from .utils import effective_status, project_interval, sha256_file
 
 BACKEND = "hal-psl-conservative"
 PSL_EDGE_SCHEMA_VERSION = "2"
@@ -169,7 +170,8 @@ class HalPslConservativeExtractor(HalEdgeExtractor):
 
 PIECEWISE_BACKEND = "hal-psl-piecewise"
 PIECEWISE_SCHEMA_VERSION = "4"
-PIECEWISE_STATUS_POLICY_VERSION = "3"
+PIECEWISE_STATUS_POLICY_VERSION = "4"
+TARGET_REUSE_REASON = "current-edge source-disjoint components overlap on one target chromosome"
 
 
 def _component_key(component) -> tuple[object, ...]:
@@ -193,8 +195,71 @@ def _piece_projection(component, start: int, end: int) -> tuple[int, int]:
     return parent_start, parent_end
 
 
-def _interval_overlap(left: tuple[int, int], right: tuple[int, int]) -> bool:
-    return left[0] < right[1] and right[0] < left[1]
+def _source_atom_summary(components, block):
+    """Count placement alternatives and source coverage without rescanning every component."""
+    boundaries = sorted({block.start, block.end} | {
+        point for c in components for point in (max(block.start, c.q_start), min(block.end, c.q_end))
+    })
+    remaining = iter(components)
+    candidate = next(remaining, None)
+    active = []
+    covered = unique = alternatives = 0
+    source_disjoint = True
+    for start, end in pairwise(boundaries):
+        active = [c for c in active if c.q_end > start]
+        while candidate is not None and candidate.q_start <= start:
+            active.append(candidate)
+            candidate = next(remaining, None)
+        if not active:
+            continue
+        covered += end - start
+        if len(active) == 1:
+            unique += 1
+            continue
+        source_disjoint = False
+        projections = {(c.t_name, *_piece_projection(c, start, end), c.relative_orientation)
+                       for c in active}
+        if len(projections) == 1:
+            unique += 1
+        else:
+            alternatives += 1
+    return covered, len(boundaries) - 1, unique, alternatives, source_disjoint
+
+
+def _target_reuse_intervals(components):
+    """Find the target overlaps for both participants in each source-disjoint pair."""
+    masks = defaultdict(list)
+    active = []
+    chromosome = None
+    indices = sorted(range(len(components)), key=lambda i: (
+        components[i].t_name, components[i].t_start, components[i].t_end, i,
+    ))
+    for index in indices:
+        current = components[index]
+        if current.t_name != chromosome:
+            chromosome = current.t_name
+            active.clear()
+        active = [other for other in active if components[other].t_end > current.t_start]
+        for other in active:
+            previous = components[other]
+            if previous.q_end <= current.q_start or current.q_end <= previous.q_start:
+                overlap = current.t_start, min(current.t_end, previous.t_end)
+                masks[other].append(overlap)
+                masks[index].append(overlap)
+        active.append(index)
+    return {index: union_intervals(spans) for index, spans in masks.items()}
+
+
+def _target_fragments(component, reuse):
+    """Partition one component into clear and reused target intervals."""
+    pending = component.t_start
+    for lo, hi in reuse:
+        if pending < lo:
+            yield pending, lo, False
+        yield lo, hi, True
+        pending = hi
+    if pending < component.t_end:
+        yield pending, component.t_end, False
 
 
 class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
@@ -248,118 +313,96 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
         unmapped: list[UnmappedEdgeEvidence] = []
         states: list[EdgeBlockState] = []
         block_statistics: list[dict[str, object]] = []
+        command_json = json.dumps(command)
         for block in blocks:
             records = grouped.get(block.block_id, [])
-            diagnostic = classify_source_mapping(AuditBlock(block.block_id, block.chrom, block.start, block.end), records)
-            if diagnostic["classification"] == "invalid_or_ambiguous":
-                raise ExtractionError(f"invalid PSL source identity/bounds for {block.block_id}")
             raw_components = [component for record in records for component in record.components]
+            if any(c.q_name != block.chrom or c.q_start < block.start or c.q_end > block.end
+                   for c in raw_components):
+                raise ExtractionError(f"invalid PSL source identity/bounds for {block.block_id}")
             component_by_key = {}
             for component in raw_components:
                 component_by_key.setdefault(_component_key(component), component)
             components = [component_by_key[key] for key in sorted(component_by_key)]
-            components = [component for component in components
-                          if component.q_start < block.end and block.start < component.q_end]
-            boundaries = sorted({block.start, block.end} | {
-                point for component in components
-                for point in (max(block.start, component.q_start), min(block.end, component.q_end))
-            })
-            atoms: list[tuple[int, int, tuple[object, ...]]] = []
-            unique_atoms = 0
-            overlapping_atoms = 0
-            for start, end in pairwise(boundaries):
-                projections = []
-                for component in components:
-                    if component.q_start <= start and end <= component.q_end:
-                        parent_start, parent_end = _piece_projection(component, start, end)
-                        projections.append((component.t_name, parent_start, parent_end, component.relative_orientation))
-                distinct = tuple(sorted(set(projections)))
-                if distinct:
-                    if len(distinct) == 1:
-                        unique_atoms += 1
-                    else:
-                        overlapping_atoms += 1
-                atoms.append((start, end, distinct))
-            mapped_bases = sum(end - start for start, end, projections in atoms if projections)
-            uncovered_bases = (block.end - block.start) - mapped_bases
-            source_disjoint = all(not _interval_overlap((a.q_start, a.q_end), (b.q_start, b.q_end))
-                                  for index, a in enumerate(components) for b in components[index + 1:])
-            target_overlap_conflict = any(
-                a.t_name == b.t_name and
-                _interval_overlap((a.t_start, a.t_end), (b.t_start, b.t_end))
-                and not _interval_overlap((a.q_start, a.q_end), (b.q_start, b.q_end))
-                for index, a in enumerate(components) for b in components[index + 1:]
+            mapped_bases, atom_count, unique_atoms, overlapping_atoms, source_disjoint = _source_atom_summary(
+                components, block,
             )
-            ordered_components = sorted(components, key=lambda component: (component.q_start, component.q_end, _component_key(component)))
+            uncovered_bases = (block.end - block.start) - mapped_bases
+            reuse_intervals = _target_reuse_intervals(components)
             chromosome_boundary_count = sum(
                 left.t_name != right.t_name
-                for left, right in pairwise(ordered_components)
+                for left, right in pairwise(components)
             )
             orientation_boundary_count = sum(
                 left.relative_orientation != right.relative_orientation
-                for left, right in pairwise(ordered_components)
+                for left, right in pairwise(components)
             )
             order_boundary_count = sum(
                 left.t_name == right.t_name and
                 left.relative_orientation == right.relative_orientation and
                 ((left.t_start > right.t_start) if left.relative_orientation == "+" else (left.t_start < right.t_start))
-                for left, right in pairwise(ordered_components)
+                for left, right in pairwise(components)
             )
             raw_outcome = "unaligned" if not components else "ambiguous" if overlapping_atoms else "unique"
             resolution = (
                 "unaligned" if raw_outcome == "unaligned" else
                 "overlapping_alternatives" if overlapping_atoms else
-                "target_overlap_conflict" if target_overlap_conflict else
+                "target_overlap_conflict" if reuse_intervals else
                 "source_disjoint_fragments" if len(records) > 1 or len(components) > 1 else
                 "single_mapping"
             )
             state = edge_block_state(block, len(records), raw_outcome=raw_outcome)
-            current_reason = ""
-            if overlapping_atoms:
-                current_reason = "current-edge distinct projections overlap on source atoms"
-            if target_overlap_conflict:
-                current_reason = "current-edge source-disjoint components overlap on one target chromosome"
+            competing_reason = "current-edge distinct projections overlap on source atoms" if overlapping_atoms else ""
+            current_reason = "; ".join(filter(None, (competing_reason, TARGET_REUSE_REASON if reuse_intervals else "")))
             if current_reason:
                 state = replace(
                     state, effective_status="ambiguous", current_edge_barrier_status="ambiguous",
                     current_edge_barrier_reason=current_reason,
                 )
             block_runs = []
+            reused_source = []
             if components:
                 occurrence_id = f"{child_node_id}:{block.block_id}:piecewise-input"
                 # The coarse child label is a fallback, not raw edge evidence.
                 fallback = replace(block, mapping_status=effective_status(
                     block.mapping_status, state.inherited_barrier_status,
                 ))
-                raw_status = effective_status(raw_outcome, state.current_edge_barrier_status)
-                for component_index, component in enumerate(components, start=1):
+                structural_copy = "1" if raw_outcome == "unique" and (local_evidence is not None or reuse_intervals) else ""
+                for index, component in enumerate(components):
                     digest = hashlib.sha256(json.dumps(_component_key(component), separators=(",", ":")).encode()).hexdigest()[:24]
-                    source_anchor = f"{occurrence_id}:fragment:{digest}:{component_index:06d}"
-                    run = EdgeMappingRun(
-                        child_node_id, block.block_id, occurrence_id, component.q_name, component.q_start,
-                        component.q_end, parent_node_id, component.t_name, component.t_start, component.t_end,
-                        component.relative_orientation, "", raw_status,
-                        source_anchor, "halLiftover", json.dumps(command), "", component.query_strand,
-                        component.target_strand_explicit or "", component.raw_strand_field, component.psl_line_number,
-                        component.component_order, raw_outcome, "", "", "", f"piece_{digest}_{component_index:06d}",
-                        state.current_edge_barrier_status, state.current_edge_barrier_reason,
-                    )
-                    if local_evidence is None:
-                        pieces = (replace(
-                            run,
-                            inherited_barrier_status=state.inherited_barrier_status,
-                            inherited_barrier_reason=state.inherited_barrier_reason,
-                        ),)
-                    else:
-                        pieces = local_evidence.inherit(run, fallback)
-                    for piece in pieces:
-                        status = effective_status(piece.status, piece.inherited_barrier_status)
-                        hypothesis_status = raw_status if local_evidence is not None else status
-                        block_runs.append(replace(
-                            piece, status=status, copy_id="1" if status == "unique" else "",
-                            hypothesis_id=f"PSLP_{digest}" if hypothesis_status == "ambiguous" else "",
-                            projection_copy_id="1" if local_evidence is not None and raw_status == "unique" else "",
-                        ))
+                    source_anchor = f"{occurrence_id}:fragment:{digest}:{index + 1:06d}"
+                    component_id = f"piece_{digest}_{index + 1:06d}"
+                    for lo, hi, reused in _target_fragments(component, reuse_intervals.get(index, ())):
+                        q0, q1 = project_interval(lo, hi, component.t_start, component.t_end,
+                                                  component.q_start, component.relative_orientation)
+                        if reused:
+                            reused_source.append((q0, q1))
+                        reason = current_reason if reused else competing_reason
+                        raw_status = "ambiguous" if reason else raw_outcome
+                        fragment = EdgeMappingRun(
+                            child_node_id, block.block_id, occurrence_id, component.q_name, q0, q1,
+                            parent_node_id, component.t_name, lo, hi, component.relative_orientation,
+                            "", raw_status, source_anchor, "halLiftover", command_json,
+                            query_strand=component.query_strand,
+                            target_strand_explicit=component.target_strand_explicit or "",
+                            raw_strand_field=component.raw_strand_field,
+                            psl_line_number=component.psl_line_number, component_order=component.component_order,
+                            raw_mapping_outcome=raw_outcome, component_id=component_id,
+                            inherited_barrier_status=state.inherited_barrier_status if local_evidence is None else "",
+                            inherited_barrier_reason=state.inherited_barrier_reason if local_evidence is None else "",
+                            current_edge_barrier_status="ambiguous" if reason else "",
+                            current_edge_barrier_reason=reason,
+                            fragment_id=f"{component_id}:{q0}-{q1}" if hi - lo != component.q_end - component.q_start else "",
+                            projection_copy_id=structural_copy,
+                        )
+                        pieces = (fragment,) if local_evidence is None else local_evidence.inherit(fragment, fallback)
+                        for piece in pieces:
+                            status = effective_status(piece.status, piece.inherited_barrier_status)
+                            hypothesis_status = raw_status if local_evidence is not None else status
+                            block_runs.append(replace(
+                                piece, status=status, copy_id="1" if status == "unique" else "",
+                                hypothesis_id=f"PSLP_{digest}" if hypothesis_status == "ambiguous" else "",
+                            ))
                 if local_evidence is not None:
                     inherited = effective_status(*(run.inherited_barrier_status for run in block_runs))
                     state = replace(
@@ -381,12 +424,13 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                     (c.q_start, c.q_end, c.t_name, c.t_start, c.t_end, c.relative_orientation)
                     for c in components
                 }), "component_count": len(components), "covered_source_bases": mapped_bases,
-                "uncovered_source_bases": uncovered_bases, "source_atom_count": max(0, len(boundaries) - 1),
+                "uncovered_source_bases": uncovered_bases, "source_atom_count": atom_count,
                 "uniquely_mapped_atom_count": unique_atoms, "overlapping_alternative_atom_count": overlapping_atoms,
                 "records_source_disjoint": source_disjoint if len(records) > 1 else False,
                 "target_chromosome_count": len({c.t_name for c in components}),
                 "relative_orientation_count": len({c.relative_orientation for c in components}),
-                "target_overlap_conflict": target_overlap_conflict,
+                "target_overlap_conflict": bool(reuse_intervals),
+                "target_reuse_source_bases": sum(hi - lo for lo, hi in union_intervals(reused_source)),
                 "chromosome_boundary_count": chromosome_boundary_count,
                 "orientation_boundary_count": orientation_boundary_count,
                 "order_boundary_count": order_boundary_count,
@@ -425,6 +469,7 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
             "blocks_with_no_chain_overlap": sum(row["raw_mapping_outcome"] == "unaligned" for row in block_statistics),
             "blocks_with_overlapping_alternative_atoms": sum(int(row["overlapping_alternative_atom_count"]) > 0 for row in block_statistics),
             "target_overlap_conflict_count": sum(bool(row["target_overlap_conflict"]) for row in block_statistics),
+            "target_reuse_source_bases": sum(int(row["target_reuse_source_bases"]) for row in block_statistics),
             "chromosome_boundary_count": sum(int(row["chromosome_boundary_count"]) for row in block_statistics),
             "orientation_boundary_count": sum(int(row["orientation_boundary_count"]) for row in block_statistics),
             "order_boundary_count": sum(int(row["order_boundary_count"]) for row in block_statistics),

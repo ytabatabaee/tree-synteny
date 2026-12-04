@@ -33,7 +33,7 @@ from .models import (
     NodeBlockOccurrence,
     UnmappedEdgeEvidence,
 )
-from .psl_extract import HalPslPiecewiseExtractor
+from .psl_extract import PIECEWISE_STATUS_POLICY_VERSION, HalPslPiecewiseExtractor
 from .runner import (
     CHECKPOINT_SCHEMA_VERSION,
     CheckpointError,
@@ -193,7 +193,8 @@ def run_hal(hal, output_dir, config: WorkflowConfig, *, executor="local", resume
             "hal_path": str(hal),
             "hal_sha256": hal_checksum,
             "tools": {name: {"path": path, "sha256": sha256_file(path)} for name, path in tools.items()},
-        }) | {"workflow_schema": 1, "science": science}
+        }) | {"workflow_schema": 1, "science": science,
+              "projection_status_policy": PIECEWISE_STATUS_POLICY_VERSION}
         payload = plan_payload | {"hal": str(hal), "hal_stamp": stamp, "identity": identity, "tools": tools}
         if old is not None:
             # Normalize tuple dependencies exactly as persisted by the manifest.
@@ -322,6 +323,8 @@ def _save_project(output, identity, description, package, parent, *, compact_out
     parameters = {"child_manifest": _dependency(package), "parent": parent}
     if _can_reuse(path, parameters, {}, identity):
         return
+    if identity.get("projection_status_policy") != PIECEWISE_STATUS_POLICY_VERSION:
+        raise CheckpointError("ancestral projection policy changed; use a fresh workflow directory")
     tools = description["tools"]
     extractor = HalPslPiecewiseExtractor(
         description["hal"], hal_checksum=identity["hal_sha256"],

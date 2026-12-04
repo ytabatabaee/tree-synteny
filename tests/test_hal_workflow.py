@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Lock
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +37,12 @@ def test_terminal_and_ancestral_dependencies(tmp_path):
     assert chain["terminal-B"] == ("sequence-B", "sequence-inner")
     assert chain["sequence-inner"] == ()
     assert chain["project-inner"] == ("reconcile-inner",)
+
+
+def test_queued_projection_rejects_a_workflow_prepared_with_the_old_policy(tmp_path, monkeypatch):
+    monkeypatch.setattr(workflow, "_dependency", lambda _: "child checksum")
+    with pytest.raises(workflow.CheckpointError, match="ancestral projection policy changed"):
+        workflow._save_project(tmp_path, {}, {}, SimpleNamespace(node_id="inner"), "root")
 
 
 def test_compact_workflow_loads_only_required_checkpoint_tables(tmp_path, monkeypatch):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
 from test_psl_extract import fake_extractor
 
 from tree_synteny.io import read_edge_mapping_runs, write_edge_mapping_runs
@@ -13,9 +14,11 @@ from tree_synteny.reconcile import ReconcileConfig, _Atom, merge_decision, recon
 
 def _psl(block: str, q0: int, q1: int, t0: int, t1: int, strand: str = "++", target: str = "chrP") -> str:
     size = q1 - q0
+    q_start = 200 - q1 if strand[0] == "-" else q0
+    t_start = 500 - t1 if strand[1:] == "-" else t0
     fields = [str(size), "0", "0", "0", "0", "0", "0", "0", strand,
               "chrQ", "200", str(q0), str(q1), target, "500", str(t0), str(t1), "1",
-              f"{size},", f"{q0},", f"{t0},"]
+              f"{size},", f"{q_start},", f"{t_start},"]
     return block + "\t" + "\t".join(fields)
 
 
@@ -131,7 +134,7 @@ def test_piecewise_edge_fields_round_trip(tmp_path):
     write_edge_mapping_runs(path, result.runs)
     loaded = read_edge_mapping_runs(path)
     assert loaded == list(result.runs)
-    assert loaded[0].current_edge_barrier_status == "ambiguous"
+    assert {row.current_edge_barrier_status for row in loaded} == {"", "ambiguous"}
 
 
 def test_inherited_barriers_survive_piecewise_unique_mapping(tmp_path):
@@ -149,20 +152,33 @@ def test_inherited_barriers_survive_piecewise_unique_mapping(tmp_path):
         assert {run.copy_id for run in result.runs} == {""}
 
 
-def test_target_overlap_from_source_disjoint_pieces_is_duplication_barrier(tmp_path):
-    raw = _psl("b", 0, 40, 100, 140) + "\n" + _psl("b", 60, 100, 120, 160) + "\n"
+@pytest.mark.parametrize(("strand", "second_overlap"), [("++", (60, 80)), ("+-", (80, 100))])
+def test_target_reuse_masks_only_the_participating_source_and_target_intervals(tmp_path, strand, second_overlap):
+    raw = "\n".join((_psl("b", 0, 40, 100, 140), _psl("b", 60, 100, 120, 160, strand))) + "\n"
     result = _extract(_extractor(tmp_path, raw), "b")
     assert result.block_states[0].effective_status == "ambiguous"
     assert result.block_states[0].inherited_barrier_status == ""
     assert result.block_states[0].current_edge_barrier_status == "ambiguous"
     assert "current-edge" in result.block_states[0].current_edge_barrier_reason
     assert result.edge_statistics["blocks"][0]["target_overlap_conflict"] is True
-    mapped = [run.to_parent_mapped_run() for run in result.runs]
-    atom = _Atom("chrP", 100, 120, tuple(mapped), (), "left_only", True)
-    decision = merge_decision(atom, replace(atom, start=120, end=140),
-                              ReconcileConfig(max_merge_gap=1000, boundary_tolerance=1000))
-    assert not decision.can_merge
-    assert "ambiguous_evidence" in decision.rejection_reasons
+    assert result.edge_statistics["target_reuse_source_bases"] == 40
+    assert len(result.runs) == 4
+    assert len({r.child_occurrence_id for r in result.runs}) == 1
+    assert len({r.component_id for r in result.runs}) == 2
+    assert len({r.fragment_id for r in result.runs}) == 4
+    assert {r.projection_copy_id for r in result.runs} == {"1"}
+    masked = [r for r in result.runs if r.current_edge_barrier_status]
+    assert {(r.child_start, r.child_end) for r in masked} == {(20, 40), second_overlap}
+    assert {(r.parent_start, r.parent_end) for r in masked} == {(120, 140)}
+    assert all(r.status == "ambiguous" and r.hypothesis_id and not r.copy_id for r in masked)
+    usable = [r for r in result.runs if not r.current_edge_barrier_status]
+    assert {(r.parent_start, r.parent_end) for r in usable} == {(100, 120), (140, 160)}
+    assert all(r.status == "unique" and r.copy_id == "1" and not r.hypothesis_id for r in usable)
+    reconciled = reconcile_node([r.to_parent_mapped_run() for r in result.runs], [],
+                                parent_node="p", left_node="q", right_node="s",
+                                config=ReconcileConfig(min_block_length=1, block_aware=True))
+    assert {(i.start, i.end) for i in reconciled.projection_issues if i.kind == "target_reuse"} == {(120, 140)}
+    assert {(r.anc_start, r.anc_end) for r in reconciled.occurrences} == {(100, 120), (140, 160)}
 
 
 def test_piecewise_identity_has_distinct_schema_and_policy(tmp_path):
@@ -170,7 +186,7 @@ def test_piecewise_identity_has_distinct_schema_and_policy(tmp_path):
     identity = extractor.identity()
     assert identity["backend"] == "hal-psl-piecewise"
     assert identity["edge_schema_version"] == "4"
-    assert identity["status_policy_version"] == "3"
+    assert identity["status_policy_version"] == "4"
 
 
 def test_piecewise_barrier_reaches_merge_decision(tmp_path):
