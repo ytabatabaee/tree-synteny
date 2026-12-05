@@ -28,7 +28,6 @@ from .io import (
     write_node_statistics,
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
-from .models import EdgeMappingRun
 from .projection import RefinedPieces, index_issues
 from .utils import accepted_mapping, log_memory_phase, project_interval, sha256_file
 
@@ -219,11 +218,12 @@ def _project_events(parent, child, runs, boundaries, local_evidence, cuts=None, 
             origins = [{"ambiguous": flag} for flag in sorted({origin["ambiguous"] for origin in origins})]
         # Known copies are independent. Multiple projections within one unresolved
         # occurrence/copy retain every coordinate, never a selected representative.
-        alternatives = defaultdict(set)
-        for run, coordinate in rows:
-            alternatives[(run.child_block_id, run.child_occurrence_id, run.copy_id)].add(
-                (run.child_chrom, coordinate)
-            )
+        if local_evidence is None:
+            alternatives = defaultdict(set)
+            for run, coordinate in rows:
+                alternatives[(run.child_block_id, run.child_occurrence_id, run.copy_id)].add(
+                    (run.child_chrom, coordinate)
+                )
         if not rows:
             if not details:
                 if origins:
@@ -403,12 +403,13 @@ class _BoundaryInterval:
 class _BoundaryLink:
     start: int
     end: int
-    run: EdgeMappingRun
-    from_child: bool
+    target: tuple[str, str]
+    target_start: int
+    strand: str
 
-    @property
-    def block_id(self):
-        return self.run.source_anchor_id
+    # The interval index uses this as a tie-breaker. Boundary closure has no
+    # use for the alignment record's identity.
+    block_id = ""
 
 
 def _boundary_indexes(packages, edges):
@@ -426,15 +427,20 @@ def _boundary_indexes(packages, edges):
     started = perf_counter()
     _memory_log("indexing accepted boundary mappings")
     links = defaultdict(list)
+    sequence_keys = {}
     for runs in edges.values():
         for run in runs:
             if not accepted_mapping(run):
                 continue
-            links[run.child_node, run.child_chrom].append(
-                _BoundaryLink(run.child_start, run.child_end + 1, run, True),
+            child = (run.child_node, run.child_chrom)
+            parent = (run.parent_node, run.parent_chrom)
+            child = sequence_keys.setdefault(child, child)
+            parent = sequence_keys.setdefault(parent, parent)
+            links[child].append(
+                _BoundaryLink(run.child_start, run.child_end + 1, parent, run.parent_start, run.strand),
             )
-            links[run.parent_node, run.parent_chrom].append(
-                _BoundaryLink(run.parent_start, run.parent_end + 1, run, False),
+            links[parent].append(
+                _BoundaryLink(run.parent_start, run.parent_end + 1, child, run.child_start, run.strand),
             )
     link_idx = {key: _IntervalIndex(links.pop(key)) for key in tuple(links)}
     _memory_log("indexed accepted boundary mappings", started=started)
@@ -446,13 +452,8 @@ def _boundary_images(link_idx, key, point):
     if index is None:
         return
     for link in index.query(point, point + 1):
-        run = link.run
-        if link.from_child:
-            target, start = (run.parent_node, run.parent_chrom), run.parent_start
-        else:
-            target, start = (run.child_node, run.child_chrom), run.child_start
-        image, _ = project_interval(point, point, link.start, link.end - 1, start, run.strand)
-        yield target, image
+        image, _ = project_interval(point, point, link.start, link.end - 1, link.target_start, link.strand)
+        yield link.target, image
 
 
 def _boundary_seeds(packages, eligibility_cuts, *, structural):
@@ -584,6 +585,43 @@ def _memory_log(phase, *, started=None):
     log_memory_phase("finalization", phase, started=started)
 
 
+@dataclass(frozen=True, slots=True)
+class _StoredEdgeRuns:
+    """Replay the same immutable edge evidence without retaining provenance in RAM."""
+
+    runs_path: Path
+    issues_path: Path
+
+    def __iter__(self):
+        issues = index_issues(read_projection_issues(self.issues_path))
+        yield from apply_placement_conflicts(iter_edge_mapping_runs(self.runs_path), issues)
+
+
+def _edge_sources(plan, packages, scratch, block_aware):
+    from .block_inputs import normalize_edge_runs
+    from .runner import _link_or_copy
+
+    edges = {}
+    for ordinal, step in enumerate(plan.steps):
+        directory = packages[step.node_id].path
+        if block_aware:
+            issues = scratch / f"{ordinal}.issues.tsv"
+            _link_or_copy(directory / "projection_issues.tsv", issues)
+        for side, child in (("left", step.left_child), ("right", step.right_child)):
+            path = directory / f"{side}_edge_runs.tsv"
+            if block_aware:
+                # Checkpoints may be replaced atomically. Hold an immutable
+                # snapshot so every pass sees the same run ordinals.
+                snapshot = scratch / f"{ordinal}.{side}.tsv"
+                _link_or_copy(path, snapshot)
+                runs = _StoredEdgeRuns(snapshot, issues)
+            else:
+                runs = normalize_edge_runs(iter_edge_mapping_runs(path))
+            edges[step.node_id, child] = runs
+            _memory_log(f"prepared edge {child} → {step.node_id}")
+    return edges
+
+
 def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False):
     """Read upward checkpoints; atomically write an independent downward tree.
 
@@ -651,7 +689,6 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             raise CheckpointError("stale downward checkpoint identity")
         _validate_output_checksums(final, manifest)
         return json.loads((final / "statistics.json").read_text())
-    from .block_inputs import normalize_edge_runs
     from .families import family_writers
 
     block_aware = common_identity.get("reconciliation_policy") == "block-aware"
@@ -661,37 +698,30 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             path = package.path / "local_evidence.tsv"
             evidence[node] = LocalEvidence(iter_node_blocks(path) if path.exists() else ())
     _memory_log("indexed local evidence")
-    edges = {}
-    for step in plan.steps:
-        directory = packages[step.node_id].path
-        issues = index_issues(read_projection_issues(directory / "projection_issues.tsv")) if block_aware else {}
-        for side, child in (("left", step.left_child), ("right", step.right_child)):
-            rows = iter_edge_mapping_runs(directory / f"{side}_edge_runs.tsv")
-            edges[step.node_id, child] = (tuple(apply_placement_conflicts(rows, issues))
-                                         if block_aware else normalize_edge_runs(rows))
-            _memory_log(f"loaded edge {child} → {step.node_id}")
-    seeds = {node: local.eligibility_cuts(packages[node].blocks) for node, local in evidence.items()}
-    _memory_log("starting boundary closure")
-    cut_origins = structural = None
-    if compact_output:
-        cuts, structural = _close_compact_boundary_partitions(packages, edges, seeds)
-    else:
-        cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True, eligibility_cuts=seeds)
-        if block_aware:
-            structural = _structural_cuts(packages, cuts, cut_origins)
-    _memory_log("closed boundary partitions")
-    refinements = {node: refine_blocks(package.blocks, cuts[node], local_evidence=evidence.get(node))
-                   for node, package in packages.items()}
-    coarse_refinements = None
-    if block_aware:
-        coarse_refinements = {
-            node: refine_blocks(package.blocks, structural[node], local_evidence=evidence[node])
-            for node, package in packages.items()
-        }
-    del structural
-    _memory_log("built fine and coarse refinements")
     with TemporaryDirectory(prefix=".downward-events-", dir=output) as temporary:
         scratch = Path(temporary)
+        edges = _edge_sources(plan, packages, scratch, block_aware)
+        seeds = {node: local.eligibility_cuts(packages[node].blocks) for node, local in evidence.items()}
+        _memory_log("starting boundary closure")
+        cut_origins = structural = None
+        if compact_output:
+            cuts, structural = _close_compact_boundary_partitions(packages, edges, seeds)
+        else:
+            cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True, eligibility_cuts=seeds)
+            if block_aware:
+                structural = _structural_cuts(packages, cuts, cut_origins)
+        _memory_log("closed boundary partitions")
+        del seeds
+        refinements = {node: refine_blocks(package.blocks, cuts[node], local_evidence=evidence.get(node))
+                       for node, package in packages.items()}
+        coarse_refinements = None
+        if block_aware:
+            coarse_refinements = {
+                node: refine_blocks(package.blocks, structural[node], local_evidence=evidence[node])
+                for node, package in packages.items()
+            }
+        del structural
+        _memory_log("built fine and coarse refinements")
         breakpoint_counts = {}
         for (parent, child), runs in edges.items():
             phase = "summarizing breakpoints" if compact_output else "writing breakpoint audit"

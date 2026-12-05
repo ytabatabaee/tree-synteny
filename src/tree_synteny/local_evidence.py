@@ -142,15 +142,22 @@ class LocalEvidence:
 
 def apply_placement_conflicts(runs, issue_index):
     """Clip exact edge evidence for closure and family export, retaining its provenance."""
+    if not issue_index:
+        yield from runs
+        return
     for run in runs:
         for lo, hi, issues in clip_issues(run, issue_index):
+            conflicts = issues & PLACEMENT_CONFLICTS
+            if (lo, hi) == (run.parent_start, run.parent_end) and not conflicts:
+                yield run
+                continue
             c0, c1 = project_interval(lo, hi, run.parent_start, run.parent_end, run.child_start, run.strand)
             updates = {}
-            if issues & PLACEMENT_CONFLICTS:
+            if conflicts:
                 updates = {
                     "current_edge_barrier_status": "ambiguous",
                     "current_edge_barrier_reason": ",".join(filter(None, (
-                        run.current_edge_barrier_reason, *sorted(issues & PLACEMENT_CONFLICTS),
+                        run.current_edge_barrier_reason, *sorted(conflicts),
                     ))),
                 }
             if (c0, c1) != (run.child_start, run.child_end):

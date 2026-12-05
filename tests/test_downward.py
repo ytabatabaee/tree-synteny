@@ -1,6 +1,8 @@
 """Common-refinement and inverse projection regressions, without HAL execution."""
 
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from itertools import pairwise
 from types import SimpleNamespace
@@ -10,8 +12,11 @@ from test_tree_runner import write_pilot_inputs
 
 from tree_synteny.cli import main
 from tree_synteny.downward import (
+    _boundary_images,
+    _boundary_indexes,
     _breakpoint_statistics,
     _clip_runs,
+    _edge_sources,
     _project,
     _project_events,
     _write_breakpoint_audit,
@@ -19,8 +24,15 @@ from tree_synteny.downward import (
     refine_blocks,
     refine_tree,
 )
-from tree_synteny.io import read_leaf_occurrences, read_node_blocks, write_edge_mapping_runs
+from tree_synteny.families import _support_rows
+from tree_synteny.io import (
+    read_leaf_occurrences,
+    read_node_blocks,
+    write_edge_mapping_runs,
+    write_projection_issues,
+)
 from tree_synteny.models import EdgeMappingRun, NodeBlock
+from tree_synteny.projection import ProjectionIssue
 from tree_synteny.runner import CheckpointError, RunTreeConfig, run_tree
 
 
@@ -66,6 +78,56 @@ def projection(blocks, runs, points):
         for chrom, point in points
     }
     return _project(parent, child, runs, boundaries)
+
+
+def test_edge_sources_replay_clipped_provenance_and_boundary_images(tmp_path):
+    directory = tmp_path / "package"
+    directory.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    left, right = directory / "left_edge_runs.tsv", directory / "right_edge_runs.tsv"
+    issue_path = directory / "projection_issues.tsv"
+    write_edge_mapping_runs(left, [run(strand="-", fragment_id="alignment")])
+    write_edge_mapping_runs(right, [run(child_node="sibling", source_anchor_id="other")])
+    write_projection_issues(
+        issue_path, [ProjectionIssue("child", "b", "occ", "1", "child", "p", 20, 40, "target_reuse")],
+    )
+    plan = SimpleNamespace(steps=[SimpleNamespace(node_id="parent", left_child="child", right_child="sibling")])
+    edges = _edge_sources(plan, {"parent": SimpleNamespace(path=directory)}, scratch, block_aware=True)
+    for path in (left, issue_path):
+        replacement = path.with_suffix(".replacement")
+        replacement.touch()
+        replacement.replace(path)
+
+    rows = edges["parent", "child"]
+    expected = [(80, 100, "", "alignment:80-100"), (60, 80, "ambiguous", "alignment:60-80"),
+                (0, 60, "", "alignment:0-60")]
+    for _ in range(2):
+        assert [(r.child_start, r.child_end, r.current_edge_barrier_status, r.fragment_id)
+                for r in rows] == expected
+    _, links = _boundary_indexes({}, {("parent", "child"): rows})
+    assert list(_boundary_images(links, ("parent", "p"), 10)) == [(("child", "q"), 90)]
+    assert list(_boundary_images(links, ("parent", "p"), 20)) == [(("child", "q"), 80)]
+    assert list(_boundary_images(links, ("parent", "p"), 30)) == []
+    assert list(_boundary_images(links, ("child", "q"), 60)) == [(("parent", "p"), 40)]
+
+    database = tmp_path / "support.sqlite"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE support (edge, run, parent, child, p0, p1, q0, q1, eligible)",
+        )
+        connection.executemany("INSERT INTO support VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            (0, 0, 0, 1, 0, 20, 80, 100, 1),
+            (0, 2, 0, 1, 40, 60, 40, 60, 1),
+            (0, 2, 0, 1, 60, 100, 0, 40, 1),
+            (1, 0, 0, 2, 0, 100, 0, 100, 1),
+        ])
+    pieces = [("parent", "p1"), ("child", "q1"), ("sibling", "q2")]
+    support = _support_rows(database, tuple(edges.values()), pieces, set(), None)
+    assert [(r["fragment_id"], r["child_piece_id"], r["child_start"]) for r in support] == [
+        ("alignment:80-100", "q1", 80), ("alignment:0-60", "q1", 40),
+        ("alignment:0-60", "q1", 0), ("", "q2", 0),
+    ]
 
 
 @pytest.mark.parametrize("strand,expected", [("+", 30), ("-", 70)])

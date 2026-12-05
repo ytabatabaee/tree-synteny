@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import asdict, replace
-from itertools import groupby
+from itertools import groupby, islice
 from operator import attrgetter, itemgetter
 from pathlib import Path
 from time import perf_counter
@@ -262,12 +262,30 @@ def _exact_support(refinements, edge_runs, piece_ids, block_aware):
 
 
 def _support_rows(database, edge_runs, piece_keys, disconnected, coarse_links):
+    # Support was inserted in edge/run order. Decode each source record at
+    # most once, even when multiple exact pieces cite the same record.
+    current_edge = current_run = -1
+    source_rows = iter(())
+    provenance = {}
     with closing(sqlite3.connect(database)) as connection:
         for edge, run, parent, child, p0, p1, q0, q1, eligible in connection.execute(
             "SELECT edge, run, parent, child, p0, p1, q0, q1, eligible FROM support ORDER BY rowid",
         ):
+            if edge != current_edge:
+                if edge < current_edge:
+                    raise ValueError("family support is out of edge order")
+                source_rows = iter(edge_runs[edge])
+                current_edge, current_run = edge, -1
+            if run != current_run:
+                if run < current_run:
+                    raise ValueError("family support is out of run order")
+                source = next(islice(source_rows, run - current_run - 1, None), None)
+                if source is None:
+                    raise ValueError("family support refers to a missing edge run")
+                provenance = dict(zip(_EDGE_FIELDS, _edge_values(source), strict=True))
+                current_run = run
             family_link = eligible and parent not in disconnected
-            row = dict(zip(_EDGE_FIELDS, _edge_values(edge_runs[edge][run]), strict=True))
+            row = provenance.copy()
             row.update(
                 parent_piece_id=piece_keys[parent][1], child_piece_id=piece_keys[child][1],
                 family_link="yes" if family_link else "no",
