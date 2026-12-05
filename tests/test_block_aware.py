@@ -24,6 +24,7 @@ from tree_synteny.io import (
     write_edge_mapping_runs,
 )
 from tree_synteny.models import EdgeMappingRun, NodeBlock
+from tree_synteny.projection import RefinedPieces
 from tree_synteny.reconcile import ReconcileConfig, reconcile_node
 from tree_synteny.runner import CheckpointError, RunTreeConfig, run_tree
 from tree_synteny.source_diagnostic import read_source_psl
@@ -518,6 +519,19 @@ def test_boundary_closure_on_a_second_accepted_copy_image():
     uncertain = normalize_edge_runs((first, alternative))
     assert len(uncertain) == 2 and all(r.hypothesis_id.startswith("C->P:") for r in uncertain)
     assert close_boundary_partitions(packages, {("P", "C"): uncertain}) == {"C": {}, "P": {}}
+
+
+def test_refined_piece_index_preserves_half_open_overlaps_and_original_ids():
+    pieces = (
+        NodeBlock("a", "P", "chr", 0, 10), NodeBlock("b", "P", "chr", 10, 20),
+        NodeBlock("c", "P", "chr", 20, 30), NodeBlock("z", "P", "chr", 10, 20),
+    )
+    index = RefinedPieces(pieces, [{"original_block_id": name} for name in ("original",) * 3 + ("other",)])
+    assert tuple(index.overlaps("original", "chr", 10, 20)) == pieces[1:2]
+    assert tuple(index.overlaps("original", "chr", 9, 21)) == pieces[:3]
+    assert tuple(index.overlaps("original", "chr", 15, 15)) == ()
+    assert tuple(index.overlaps("original", "other", 0, 30)) == ()
+    assert tuple(index.overlaps("other", "chr", 10, 20)) == pieces[3:]
 
 
 def test_compact_closure_preserves_structural_and_eligibility_only_cuts():

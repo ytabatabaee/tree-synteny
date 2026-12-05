@@ -117,6 +117,29 @@ def union_intervals(intervals):
     return merged
 
 
+class RefinedPieces:
+    """Index the sorted half-open partition of each original block."""
+
+    def __init__(self, pieces, lineage):
+        self._tracks = defaultdict(list)
+        for piece, origin in zip(pieces, lineage, strict=True):
+            self._tracks[origin["original_block_id"], piece.chrom].append(piece)
+
+    def overlaps(self, block_id, chrom, start, end):
+        if end <= start:
+            return
+        track = self._tracks.get((block_id, chrom), ())
+        first = bisect_right(track, start, key=_piece_end)
+        for i in range(first, len(track)):
+            piece = track[i]
+            if piece.start >= end:
+                break
+            yield piece
+
+
+_piece_end = attrgetter("end")
+
+
 def _overlapping_pairs(geometry, chromosome, start, end):
     active_by_copy = defaultdict(list)
     previous_chrom = None

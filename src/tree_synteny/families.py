@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import csv
+import sqlite3
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import asdict, replace
+from itertools import groupby
+from operator import attrgetter, itemgetter
 from pathlib import Path
+from time import perf_counter
 
 from .ancestry import AncestryReader, clip_leaf, finalized_checkpoint, project_leaf_link
 from .block_inputs import PairedComponent, stable_id
 from .extract import _IntervalIndex
 from .local_evidence import family_eligible
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
-from .projection import union_intervals
+from .projection import RefinedPieces, union_intervals
 from .reconcile import ReconciledOccurrence
-from .utils import accepted_mapping
+from .utils import accepted_mapping, log_memory_phase
+
+_EDGE_FIELDS = tuple(EdgeMappingRun.__dataclass_fields__)
+_edge_values = attrgetter(*_EDGE_FIELDS)
 
 
 def _table(path, fields, rows):
@@ -31,11 +39,8 @@ def _rows(path):
 
 
 def _children_share_support(candidates):
-    """Check that neighbours overlap on exact bases, possibly through other neighbours."""
-    children = {child for _, _, child, _ in candidates}
-    if len(children) < 2:
-        return True
-    representatives = {child: child for child in children}
+    """Accumulate connectivity from intervals ordered by their start coordinates."""
+    representatives = {}
 
     def find(child):
         while representatives[child] != child:
@@ -44,12 +49,14 @@ def _children_share_support(candidates):
         return child
 
     furthest_end, furthest_child = -1, None
-    for start, end, child, _ in sorted(candidates, key=lambda candidate: candidate[:3]):
+    for start, end, child in candidates:
+        representatives.setdefault(child, child)
         if start < furthest_end:
             representatives[find(child)] = find(furthest_child)
         if end > furthest_end:
             furthest_end, furthest_child = end, child
-    return len({find(child) for child in children}) == 1
+    root = find(furthest_child) if representatives else None
+    return representatives.keys(), all(find(child) == root for child in representatives)
 
 
 def _components(items, links):
@@ -71,7 +78,72 @@ def _components(items, links):
     return groups.values()
 
 
-def _coarse_tables(refinements, pieces, origins, support, depths, root, min_length):
+def _fine_links(connection, piece_keys, disconnected, block_aware):
+    rows = connection.execute(
+        "SELECT parent, p0, p1, child FROM support WHERE eligible ORDER BY parent, p0, p1, child",
+    )
+    for parent, group in groupby(rows, itemgetter(0)):
+        if block_aware:
+            children, connected = _children_share_support((lo, hi, child) for _, lo, hi, child in group)
+            if not connected:
+                disconnected.add(parent)
+                continue
+        else:
+            children = {child for _, _, _, child in group}
+        for child in children:
+            yield piece_keys[parent], piece_keys[child]
+
+
+def _eligible_coarse_intervals(connection, coarse_by_piece, disconnected):
+    for parent, child, p0, p1, q0, q1 in connection.execute(
+        "SELECT parent, child, p0, p1, q0, q1 FROM support NOT INDEXED WHERE eligible",
+    ):
+        if parent not in disconnected:
+            yield coarse_by_piece[parent], coarse_by_piece[child], p0, p1, q0, q1
+
+
+def _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected):
+    # The value for each block and neighbouring node is its sole compatible
+    # block, or None if more than one distinct block competes on that edge.
+    neighbours = {}
+    for parent, child, *_ in _eligible_coarse_intervals(connection, coarse_by_piece, disconnected):
+        for block, other in ((parent, child), (child, parent)):
+            key = block, coarse_keys[other][0]
+            if neighbours.setdefault(key, other) != other:
+                neighbours[key] = None
+    candidates = {
+        (block, other) for (block, _), other in neighbours.items()
+        if other is not None and block < other and neighbours.get((other, coarse_keys[block][0])) == block
+    }
+    del neighbours
+    if not candidates:
+        return candidates
+
+    def incident_rows():
+        for parent, child, p0, p1, q0, q1 in _eligible_coarse_intervals(connection, coarse_by_piece, disconnected):
+            if (min(parent, child), max(parent, child)) in candidates:
+                yield parent, p0, p1, child
+                yield child, q0, q1, parent
+
+    # Distinct ranges suffice for the support-connectivity check. Keeping the
+    # sorted ranges on disk avoids two Python incidence records per support row.
+    connection.execute(
+        "CREATE TABLE incident (block INTEGER, lo INTEGER, hi INTEGER, neighbour INTEGER, "
+        "PRIMARY KEY (block, lo, hi, neighbour)) WITHOUT ROWID",
+    )
+    connection.executemany("INSERT OR IGNORE INTO incident VALUES (?, ?, ?, ?)", incident_rows())
+    rows = connection.execute("SELECT block, lo, hi, neighbour FROM incident ORDER BY block, lo, hi, neighbour")
+    rejected = set()
+    for block, group in groupby(rows, itemgetter(0)):
+        _, connected = _children_share_support((lo, hi, other) for _, lo, hi, other in group)
+        if not connected:
+            rejected.add(block)
+    connection.execute("DROP TABLE incident")
+    return {(a, b) for a, b in candidates if a not in rejected and b not in rejected}
+
+
+def _coarse_tables(refinements, pieces, origins, piece_keys, connection, disconnected,
+                   depths, root, min_length):
     """Lift only unopposed, connected exact family links to structural blocks."""
     blocks, original_ids = {}, {}
     by_origin = defaultdict(list)
@@ -93,33 +165,12 @@ def _coarse_tables(refinements, pieces, origins, support, depths, root, min_leng
             raise ValueError(f"fine piece crosses its coarse partition: {piece.block_id}")
         coarse_of[key] = key[0], block.block_id
 
-    candidates = defaultdict(list)
-    neighbours_on_edge = defaultdict(set)
-    for row in support:
-        parent = coarse_of[row["parent_node"], row["parent_piece_id"]]
-        child = coarse_of[row["child_node"], row["child_piece_id"]]
-        row.update(parent_coarse_block_id=parent[1], child_coarse_block_id=child[1], coarse_family_link="no")
-        if row["family_link"] == "yes":
-            candidates[parent, child].append(row)
-            neighbours_on_edge[parent, child[0]].add(child)
-            neighbours_on_edge[child, parent[0]].add(parent)
-
-    links = {}
-    incident = defaultdict(list)
-    for (parent, child), rows in candidates.items():
-        # Fine links can be valid even when their coarse endpoints are not
-        # equivalent, such as two separate structural groups on one edge.
-        if len(neighbours_on_edge[parent, child[0]]) != 1 or len(neighbours_on_edge[child, parent[0]]) != 1:
-            continue
-        links[parent, child] = rows
-        for row in rows:
-            incident[parent].append((row["parent_start"], row["parent_end"], child, row))
-            incident[child].append((row["child_start"], row["child_end"], parent, row))
-    disconnected = {key for key, rows in incident.items() if not _children_share_support(rows)}
-    accepted_links = [(a, b) for a, b in links if a not in disconnected and b not in disconnected]
-    for pair in accepted_links:
-        for row in links[pair]:
-            row["coarse_family_link"] = "yes"
+    coarse_keys = tuple(blocks)
+    coarse_ids = {block: i for i, block in enumerate(coarse_keys)}
+    coarse_by_piece = tuple(coarse_ids[coarse_of[key]] for key in piece_keys)
+    del starts, by_origin, coarse_ids
+    accepted = _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected)
+    accepted_links = ((coarse_keys[a], coarse_keys[b]) for a, b in accepted)
 
     block_metadata, families = {}, []
     for component in _components(blocks, accepted_links):
@@ -166,14 +217,77 @@ def _coarse_tables(refinements, pieces, origins, support, depths, root, min_leng
         "coarse_blocks.tsv": lambda p: _table(p, block_fields, coarse_rows),
         "uncertainty_masks.tsv": lambda p: _table(p, mask_fields, masks),
     }
-    return {piece: (key[1], block_metadata[key]["coarse_family_id"]) for piece, key in coarse_of.items()}, writers
+    metadata = {piece: (key[1], block_metadata[key]["coarse_family_id"]) for piece, key in coarse_of.items()}
+    return metadata, writers, (coarse_keys, coarse_by_piece, accepted)
 
 
-def family_writers(packages, refinements, edges, node_order, min_length, *, coarse_refinements=None):
-    """Build family equivalence from connected accepted correspondences."""
+def _exact_support(refinements, edge_runs, piece_ids, block_aware):
+    """Yield clipped rows as coordinates, integer piece IDs and input offsets."""
+    by_parent_chrom = defaultdict(list)
+    children = {node: RefinedPieces(*partition) for node, partition in refinements.items()}
+    for node, (blocks, _) in refinements.items():
+        for block in blocks:
+            by_parent_chrom[node, block.chrom].append(block)
+    indices = {key: _IntervalIndex(by_parent_chrom.pop(key)) for key in tuple(by_parent_chrom)}
+    for edge_id, runs in enumerate(edge_runs):
+        for run_id, run in enumerate(runs):
+            if not accepted_mapping(run):
+                continue
+            index = indices.get((run.parent_node, run.parent_chrom))
+            if index is None:
+                continue
+            geometry = PairedComponent(run.child_chrom, run.child_start, run.child_end, run.parent_chrom,
+                                       run.parent_start, run.parent_end, run.strand)
+            for child in children[run.child_node].overlaps(
+                run.child_block_id, run.child_chrom, run.child_start, run.child_end,
+            ):
+                clipped = geometry.clip("child", child.start, child.end)
+                parents = index.query(clipped.parent_start, clipped.parent_end)
+                if len(parents) > 1:
+                    raise ValueError("accepted edge crosses a finalized boundary without a matching cut")
+                for parent in parents:
+                    exact = clipped.clip("parent", parent.start, parent.end)
+                    family_link = parent.classification not in {
+                        "duplication_conflict", "orientation_conflict", "order_conflict",
+                    }
+                    if block_aware:
+                        # Both endpoints are finalized pieces with locally
+                        # recomputed eligibility and closed exact boundaries.
+                        family_link = family_eligible(parent) and family_eligible(child)
+                    yield (
+                        edge_id, run_id, piece_ids[parent.node, parent.block_id],
+                        piece_ids[child.node, child.block_id], exact.parent_start, exact.parent_end,
+                        exact.child_start, exact.child_end, family_link,
+                    )
+
+
+def _support_rows(database, edge_runs, piece_keys, disconnected, coarse_links):
+    with closing(sqlite3.connect(database)) as connection:
+        for edge, run, parent, child, p0, p1, q0, q1, eligible in connection.execute(
+            "SELECT edge, run, parent, child, p0, p1, q0, q1, eligible FROM support ORDER BY rowid",
+        ):
+            family_link = eligible and parent not in disconnected
+            row = dict(zip(_EDGE_FIELDS, _edge_values(edge_runs[edge][run]), strict=True))
+            row.update(
+                parent_piece_id=piece_keys[parent][1], child_piece_id=piece_keys[child][1],
+                family_link="yes" if family_link else "no",
+                parent_start=p0, parent_end=p1, child_start=q0, child_end=q1,
+            )
+            if coarse_links is not None:
+                coarse_keys, coarse_by_piece, accepted = coarse_links
+                a, b = coarse_by_piece[parent], coarse_by_piece[child]
+                linked = family_link and (min(a, b), max(a, b)) in accepted
+                row.update(
+                    parent_coarse_block_id=coarse_keys[a][1], child_coarse_block_id=coarse_keys[b][1],
+                    coarse_family_link="yes" if linked else "no",
+                )
+            yield row
+
+
+def family_writers(packages, refinements, edges, node_order, min_length, *, scratch, coarse_refinements=None):
+    """Build families using disk-backed exact support and compact in-memory graph state."""
     block_aware = coarse_refinements is not None
     pieces, origins = {}, {}
-    by_origin, by_parent_chrom = defaultdict(list), defaultdict(list)
     rank = {node: i for i, node in enumerate(node_order)}
     depths = {node_order[0]: 0}
     for parent, child in sorted(edges, key=lambda key: rank[key[0]]):
@@ -182,65 +296,49 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, coar
         for block, origin in zip(blocks, lineage, strict=True):
             key = node, block.block_id
             pieces[key], origins[key] = block, origin
-            by_origin[node, origin["original_block_id"]].append(block)
-            by_parent_chrom[node, block.chrom].append(block)
-    indices = {key: _IntervalIndex(blocks) for key, blocks in by_parent_chrom.items()}
-    support, unresolved = [], []
-    candidates_by_parent = defaultdict(list)
-    fields = tuple(EdgeMappingRun.__dataclass_fields__)
-    support_fields = ("parent_piece_id", "child_piece_id", "family_link", *fields)
-    for (_parent, _child), runs in sorted(edges.items()):
-        for run in runs:
-            if not accepted_mapping(run):
-                unresolved.append(asdict(run))
-                continue
-            index = indices.get((run.parent_node, run.parent_chrom))
-            if index is None:
-                continue
-            geometry = PairedComponent(run.child_chrom, run.child_start, run.child_end, run.parent_chrom,
-                                       run.parent_start, run.parent_end, run.strand)
-            for child in by_origin[run.child_node, run.child_block_id]:
-                if child.chrom != run.child_chrom:
-                    continue
-                clipped = geometry.clip("child", child.start, child.end)
-                if clipped is None:
-                    continue
-                parents = index.query(clipped.parent_start, clipped.parent_end)
-                if len(parents) > 1:
-                    raise ValueError("accepted edge crosses a finalized boundary without a matching cut")
-                for parent in parents:
-                    exact = clipped.clip("parent", parent.start, parent.end)
-                    a, b = (parent.node, parent.block_id), (child.node, child.block_id)
-                    family_link = parent.classification not in {
-                        "duplication_conflict", "orientation_conflict", "order_conflict",
-                    }
-                    if block_aware:
-                        # Both endpoints are finalized pieces with locally
-                        # recomputed eligibility and closed exact boundaries.
-                        family_link = family_eligible(parent) and family_eligible(child)
-                    row = {
-                        "parent_piece_id": a[1], "child_piece_id": b[1],
-                        "family_link": "yes" if family_link else "no",
-                        **asdict(run), **asdict(exact),
-                    }
-                    support.append(row)
-                    if family_link:
-                        candidates_by_parent[a].append((exact.parent_start, exact.parent_end, b, row))
-
-    fine_links = set()
-    for parent, candidates in candidates_by_parent.items():
-        if block_aware and not _children_share_support(candidates):
-            for _, _, _, row in candidates:
-                row["family_link"] = "no"
-            continue
-        fine_links.update((parent, child) for _, _, child, _ in candidates)
+    piece_keys = tuple(pieces)
+    piece_ids = {key: i for i, key in enumerate(piece_keys)}
+    edge_runs = tuple(runs for _, runs in sorted(edges.items()))
+    database = scratch / "family-support.sqlite"
+    disconnected = set()
     family_rows, piece_rows = [], []
     root = node_order[0]
     coarse_ids, coarse_writers = {}, {}
-    if block_aware:
-        coarse_ids, coarse_writers = _coarse_tables(coarse_refinements, pieces, origins, support, depths, root, min_length)
-        support_fields += ("parent_coarse_block_id", "child_coarse_block_id", "coarse_family_link")
-    for component in _components(pieces, fine_links):
+    coarse_links = None
+    support_fields = ("parent_piece_id", "child_piece_id", "family_link", *_EDGE_FIELDS)
+    # The spool is temporary and remains private until all output tables can
+    # be published together. Full provenance stays in the input edge records.
+    with closing(sqlite3.connect(database)) as connection:
+        connection.executescript(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; "
+            "PRAGMA cache_size = -65536; PRAGMA temp_store = FILE; "
+            "CREATE TABLE support (edge INTEGER, run INTEGER, parent INTEGER, child INTEGER, "
+            "p0 INTEGER, p1 INTEGER, q0 INTEGER, q1 INTEGER, eligible INTEGER);",
+        )
+        started = perf_counter()
+        log_memory_phase("finalization", "spooling exact family support")
+        connection.executemany(
+            "INSERT INTO support VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            _exact_support(refinements, edge_runs, piece_ids, block_aware),
+        )
+        del piece_ids
+        log_memory_phase("finalization", f"spooled {connection.total_changes:,} exact support rows", started=started)
+        started = perf_counter()
+        connection.execute("CREATE INDEX eligible_by_parent ON support (parent, p0, p1, child) WHERE eligible")
+        log_memory_phase("finalization", "indexed family support", started=started)
+        started = perf_counter()
+        components = _components(pieces, _fine_links(connection, piece_keys, disconnected, block_aware))
+        log_memory_phase("finalization", "resolved fine family connectivity", started=started)
+        if block_aware:
+            started = perf_counter()
+            coarse_ids, coarse_writers, coarse_links = _coarse_tables(
+                coarse_refinements, pieces, origins, piece_keys, connection, disconnected, depths, root, min_length,
+            )
+            support_fields += ("parent_coarse_block_id", "child_coarse_block_id", "coarse_family_link")
+            log_memory_phase("finalization", "resolved coarse family connectivity", started=started)
+        connection.commit()
+    started = perf_counter()
+    for component in components:
         family_id = stable_id("family-", [
             (node, piece_id, pieces[node, piece_id].chrom, pieces[node, piece_id].start,
              pieces[node, piece_id].end) for node, piece_id in component
@@ -277,6 +375,7 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, coar
                     "classification", "original_block_id", "anchor")
     if block_aware:
         piece_fields += ("family_eligible", "coarse_family_id", "coarse_block_id")
+    log_memory_phase("finalization", "assembled family and piece tables", started=started)
 
     def missing_rows():
         for (parent, child), runs in sorted(edges.items()):
@@ -306,8 +405,13 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, coar
         **coarse_writers,
         "families.tsv": lambda p: _table(p, family_fields, family_rows),
         "pieces.tsv": lambda p: _table(p, piece_fields, piece_rows),
-        "edge_support.tsv": lambda p: _table(p, support_fields, support),
-        "unresolved.tsv": lambda p: _table(p, fields, unresolved),
+        "edge_support.tsv": lambda p: _table(
+            p, support_fields, _support_rows(database, edge_runs, piece_keys, disconnected, coarse_links),
+        ),
+        "unresolved.tsv": lambda p: _table(p, _EDGE_FIELDS, (
+            dict(zip(_EDGE_FIELDS, _edge_values(run), strict=True))
+            for runs in edge_runs for run in runs if not accepted_mapping(run)
+        )),
         "unmapped.tsv": lambda p: _table(p, tuple(UnmappedEdgeEvidence.__dataclass_fields__), missing_rows()),
     }
 

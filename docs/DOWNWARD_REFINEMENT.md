@@ -20,6 +20,8 @@ The finalized `downward/` package contains split lineage and breakpoint events p
 
 Compact finalization closes structural coordinates first, then closes the remaining eligibility boundaries. Each coordinate is visited once and carries one structural flag. Detailed output also tracks individual breakpoint origins for its event audit. Enable `TREE_SYNTENY_MEMORY_LOG=1` to see separate timings and memory measurements for boundary indexing and propagation.
 
+Family construction uses a coordinate index to skip refined pieces outside each aligned span. It stores exact clipped coordinates and row references in a temporary SQLite database beside the output. Finalization streams complete support and unresolved rows into the published checkpoint in their original order. The memory log reports support collection, fine and coarse connectivity, and checkpoint writing separately.
+
 ## Checkpoint identity
 
 The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Resume validates the upward inputs and finalized outputs.

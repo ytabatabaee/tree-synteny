@@ -29,7 +29,7 @@ from .io import (
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .models import EdgeMappingRun
-from .projection import index_issues
+from .projection import RefinedPieces, index_issues
 from .utils import accepted_mapping, log_memory_phase, project_interval, sha256_file
 
 DOWNWARD_SCHEMA_VERSION = "7"
@@ -109,33 +109,23 @@ def refine_blocks(blocks, cuts, ambiguous_cuts=(), *, local_evidence=None):
     return tuple(output), lineage
 
 
-def _pieces_by_original(pieces, lineage):
-    by_original = defaultdict(list)
-    for piece, origin in zip(pieces, lineage, strict=True):
-        by_original[origin["original_block_id"]].append(piece)
-    return by_original
-
-
-def _split_node_occurrences(rows, by_original):
+def _split_node_occurrences(rows, index):
     for row in rows:
-        for piece in by_original[row.block_id]:
+        for piece in index.overlaps(row.block_id, row.node_chrom, row.node_start, row.node_end):
             start, end = max(row.node_start, piece.start), min(row.node_end, piece.end)
-            if row.node_chrom == piece.chrom and start < end:
-                yield replace(
-                    row,
-                    block_id=piece.block_id,
-                    node_start=start,
-                    node_end=end,
-                    status="ambiguous" if piece.mapping_status == "ambiguous" else row.status,
-                )
+            yield replace(
+                row,
+                block_id=piece.block_id,
+                node_start=start,
+                node_end=end,
+                status="ambiguous" if piece.mapping_status == "ambiguous" else row.status,
+            )
 
 
-def _split_leaf_occurrences(rows, by_original):
+def _split_leaf_occurrences(rows, index):
     for row in rows:
-        for piece in by_original[row.block_id]:
+        for piece in index.overlaps(row.block_id, row.node_chrom, row.node_start, row.node_end):
             start, end = max(row.node_start, piece.start), min(row.node_end, piece.end)
-            if row.node_chrom != piece.chrom or start >= end:
-                continue
             if row.strand == "+":
                 a, b = row.start + start - row.node_start, row.start + end - row.node_start
             else:
@@ -152,12 +142,10 @@ def _split_leaf_occurrences(rows, by_original):
 
 
 def _iter_clipped_runs(runs, pieces, lineage):
-    by_original = _pieces_by_original(pieces, lineage)
+    index = RefinedPieces(pieces, lineage)
     for run in runs:
-        for piece in by_original[run.child_block_id]:
+        for piece in index.overlaps(run.child_block_id, run.child_chrom, run.child_start, run.child_end):
             start, end = max(run.child_start, piece.start), min(run.child_end, piece.end)
-            if start >= end:
-                continue
             if run.strand == "+":
                 a, b = (
                     run.parent_start + start - run.child_start,
@@ -573,14 +561,14 @@ def _structural_cuts(packages, cuts, origins):
 
 def _occurrence_writers(prefix, directory, pieces, lineage):
     def write_nodes(path):
-        by_original = _pieces_by_original(pieces, lineage)
+        index = RefinedPieces(pieces, lineage)
         rows = iter_node_occurrences(directory / "node_occurrences.tsv")
-        write_node_occurrences(path, _split_node_occurrences(rows, by_original))
+        write_node_occurrences(path, _split_node_occurrences(rows, index))
 
     def write_leaves(path):
-        by_original = _pieces_by_original(pieces, lineage)
+        index = RefinedPieces(pieces, lineage)
         rows = iter_leaf_occurrences(directory / "leaf_occurrences.tsv")
-        write_leaf_occurrences(path, _split_leaf_occurrences(rows, by_original))
+        write_leaf_occurrences(path, _split_leaf_occurrences(rows, index))
 
     return {prefix + "node_occurrences.tsv": write_nodes,
             prefix + "leaf_occurrences.tsv": write_leaves}
@@ -744,11 +732,12 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
                 )
         del cuts
         minimum = packages[plan.root.node_id].manifest.get("parameters", {}).get("min_block_length", 1)
+        family_started = perf_counter()
         _memory_log("building block families")
         writers.update(family_writers(
-            packages, refinements, edges, node_order, minimum, coarse_refinements=coarse_refinements,
+            packages, refinements, edges, node_order, minimum, scratch=scratch, coarse_refinements=coarse_refinements,
         ))
-        _memory_log("built block families")
+        _memory_log("built block families", started=family_started)
         writers["statistics.json"] = lambda p: _write_json(p, node_rows)
         writers["statistics.tsv"] = lambda p: write_node_statistics(p, node_rows)
         # A crash cannot leave a COMPLETE marker for only part of the refined tree.
@@ -761,10 +750,12 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
 
             wrapped[name] = write
 
+        write_started = perf_counter()
+        _memory_log("writing downward checkpoint")
         _write_checkpoint_files(
             final,
             wrapped,
             {"identity": identity, "kind": "downward", "schema_version": DOWNWARD_SCHEMA_VERSION},
         )
-    _memory_log("published downward checkpoint")
+    _memory_log("published downward checkpoint", started=write_started)
     return node_rows
