@@ -10,7 +10,9 @@ import pytest
 from test_psl_extract import fake_extractor
 
 from tree_synteny.audit import AuditBlock
+from tree_synteny.extract import _IntervalIndex
 from tree_synteny.io import read_edge_mapping_runs, write_edge_mapping_runs
+from tree_synteny.local_evidence import LocalEvidence
 from tree_synteny.models import NodeBlock
 from tree_synteny.psl_extract import (
     HalPslPiecewiseExtractor,
@@ -61,7 +63,7 @@ def test_source_disjoint_records_are_unique_fragments(tmp_path):
 def test_summary_only_projection_keeps_components_states_and_counts(tmp_path):
     raw = _psl("b", 0, 60, 100, 160) + "\n" + _psl("b", 40, 100, 300, 360) + "\n"
     extractor = _extractor(tmp_path, raw)
-    blocks = (NodeBlock("b", "q", "chrQ", 0, 100),)
+    blocks = (NodeBlock("b", "q", "chrQ", 0, 100), NodeBlock("missing", "q", "chrQ", 100, 120))
     full = extractor.extract("q", "p", "Q", "P", blocks)
     compact = extractor.extract("q", "p", "Q", "P", blocks, detailed_audit=False)
     assert compact.runs == full.runs
@@ -69,6 +71,37 @@ def test_summary_only_projection_keeps_components_states_and_counts(tmp_path):
     assert compact.edge_statistics == {key: value for key, value in full.edge_statistics.items() if key != "blocks"}
     assert dict(compact.artifacts) == {key: value for key, value in full.artifacts
                                        if key not in {"psl_provenance.json", "piecewise_statistics.json"}}
+
+
+def test_projection_can_build_inherited_evidence_after_liftover(tmp_path):
+    extractor = _extractor(tmp_path, _psl("b", 0, 40, 100, 140) + "\n")
+    block = NodeBlock("b", "q", "chrQ", 0, 100)
+    rows = (NodeBlock("b", "q", "chrQ", 10, 20, "complex", "ambiguous"),)
+
+    def load():
+        assert (tmp_path / "invoked").is_file()
+        return LocalEvidence(iter(rows))
+
+    result = extractor.extract("q", "p", "Q", "P", (block,), load_local_evidence=load)
+    expected = extractor.extract("q", "p", "Q", "P", (block,), local_evidence=LocalEvidence(rows))
+    assert result == expected
+    assert [run.inherited_barrier_status for run in result.runs] == ["", "ambiguous", ""]
+
+
+def test_local_evidence_preserves_disjoint_and_overlapping_queries():
+    rows = (
+        NodeBlock("ordered", "q", "chrQ", 10, 20, "shared_consistent"),
+        NodeBlock("unordered", "q", "chrQ", 16, 28, "ambiguous", "ambiguous"),
+        NodeBlock("ordered", "q", "chrQ", 20, 25, "complex", "ambiguous"),
+        NodeBlock("unordered", "q", "chrQ", 10, 21, "shared_consistent"),
+        NodeBlock("large", "q", "chrQ", 2**64, 2**64 + 5, "shared_consistent"),
+    )
+    evidence = LocalEvidence(iter(rows))
+    for label in ("ordered", "unordered", "large"):
+        selected = [row for row in rows if row.block_id == label]
+        reference = _IntervalIndex(selected)
+        for start, end in ((0, 10), (10, 20), (15, 26), (20, 20), (25, 35), (0, 2**64 + 1)):
+            assert tuple(evidence.overlaps(selected[0], start, end)) == reference.query(start, end)
 
 
 def test_many_components_across_disjoint_records(tmp_path):

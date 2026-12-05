@@ -575,12 +575,15 @@ def _extract_child_edge(
         from .psl_extract import HalPslPiecewiseExtractor
 
         if isinstance(extractor, HalPslPiecewiseExtractor):
-            started = time.perf_counter()
-            log_memory_phase("projection", "loading and indexing local evidence")
-            evidence = _checkpoint_local_evidence(package)
-            log_memory_phase("projection", "indexed local evidence", started=started)
+            def load_evidence():
+                started = time.perf_counter()
+                log_memory_phase("projection", "loading and indexing local evidence")
+                evidence = _checkpoint_local_evidence(package)
+                log_memory_phase("projection", "indexed local evidence", started=started)
+                return evidence
+
             return extractor.extract(child_node, parent_node, child_genome, parent_genome, blocks,
-                                     local_evidence=evidence,
+                                     load_local_evidence=load_evidence,
                                      detailed_audit=detailed_audit)
     return extractor.extract(child_node_id=child_node, parent_node_id=parent_node, child_hal_genome=child_genome,
                              parent_hal_genome=parent_genome, child_blocks=blocks)

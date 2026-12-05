@@ -277,14 +277,16 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
 
     def extract(self, child_node_id: str, parent_node_id: str, child_hal_genome: str,
                 parent_hal_genome: str, child_blocks: Iterable[NodeBlock], *,
-                local_evidence=None, detailed_audit=True) -> EdgeExtractionResult:
+                local_evidence=None, load_local_evidence=None, detailed_audit=True) -> EdgeExtractionResult:
         if self.parent_map.get(child_hal_genome) != parent_hal_genome:
             raise ExtractionError(f"not a direct HAL child-to-parent edge: {child_hal_genome}->{parent_hal_genome}")
+        if local_evidence is not None and load_local_evidence is not None:
+            raise ValueError("Pass local evidence or its loader, not both")
         blocks = tuple(sorted(child_blocks, key=lambda b: (b.chrom, b.start, b.end, b.block_id)))
         if len({b.block_id for b in blocks}) != len(blocks) or any(b.node != child_node_id for b in blocks):
             raise ExtractionError("duplicate block IDs or blocks from a different child node")
         if not blocks:
-            return self._piecewise_result((), (), (), "", "", "", (), detailed_audit=detailed_audit)
+            return self._piecewise_result([], (), (), "", "", "", (), detailed_audit=detailed_audit)
 
         command = (self.hal_liftover, "--outPSLWithName", str(self.hal_path), child_hal_genome,
                    "child.bed", parent_hal_genome, "parent.psl")
@@ -303,6 +305,8 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                 raise ExtractionError("halLiftover did not create parent.psl")
             log_memory_phase("projection", f"HAL liftover wrote {path.stat().st_size:,} PSL bytes",
                              started=started, children=True)
+            if load_local_evidence is not None:
+                local_evidence = load_local_evidence()
             log_memory_phase("projection", "starting PSL parsing")
             started = perf_counter()
             raw = path.read_text(encoding="utf-8")
@@ -315,6 +319,7 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
         unmapped: list[UnmappedEdgeEvidence] = []
         states: list[EdgeBlockState] = []
         block_statistics: list[dict[str, object]] = []
+        totals: Counter[str] = Counter()
         log_memory_phase("projection", "starting overlap checks and exact mapping construction")
         started = perf_counter()
         overlap_seconds = 0.0
@@ -334,8 +339,6 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
             uncovered_bases = (block.end - block.start) - mapped_bases
             reuse_intervals = _target_reuse_intervals(components)
             overlap_seconds += perf_counter() - overlap_start
-            # Components are in source order because the key starts with their source coordinates.
-            source_disjoint = all(a.q_end <= b.q_start for a, b in pairwise(components))
             chromosome_boundary_count = sum(
                 left.t_name != right.t_name
                 for left, right in pairwise(components)
@@ -351,13 +354,6 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                 for left, right in pairwise(components)
             )
             raw_outcome = "unaligned" if not components else "ambiguous" if overlapping_atoms else "unique"
-            resolution = (
-                "unaligned" if raw_outcome == "unaligned" else
-                "overlapping_alternatives" if overlapping_atoms else
-                "target_overlap_conflict" if reuse_intervals else
-                "source_disjoint_fragments" if len(records) > 1 or len(components) > 1 else
-                "single_mapping"
-            )
             state = edge_block_state(block, len(records), raw_outcome=raw_outcome)
             competing_reason = "current-edge distinct projections overlap on source atoms" if overlapping_atoms else ""
             current_reason = "; ".join(filter(None, (competing_reason, TARGET_REUSE_REASON if reuse_intervals else "")))
@@ -422,33 +418,50 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                     )
                 runs.extend(block_runs)
             states.append(state)
-            line_numbers = sorted({record.psl_line_number for record in records})
-            block_statistics.append({
-                "block_id": block.block_id, "input_block_bases": block.end - block.start,
-                "raw_psl_record_count": len(records), "raw_component_count": len(raw_components),
+            block_totals = {
+                "raw_component_count": len(raw_components),
                 "normalized_distinct_component_count": len(components),
                 "distinct_geometric_projection_count": len({
                     (c.q_start, c.q_end, c.t_name, c.t_start, c.t_end, c.relative_orientation)
                     for c in components
                 }), "component_count": len(components), "covered_source_bases": mapped_bases,
-                "uncovered_source_bases": uncovered_bases, "source_atom_count": atom_count,
-                "uniquely_mapped_atom_count": unique_atoms, "overlapping_alternative_atom_count": overlapping_atoms,
-                "records_source_disjoint": source_disjoint if len(records) > 1 else False,
-                "target_chromosome_count": len({c.t_name for c in components}),
-                "relative_orientation_count": len({c.relative_orientation for c in components}),
-                "target_overlap_conflict": bool(reuse_intervals),
+                "uncovered_source_bases": uncovered_bases,
                 "target_reuse_source_bases": sum(hi - lo for lo, hi in union_intervals(reused_source)),
                 "chromosome_boundary_count": chromosome_boundary_count,
                 "orientation_boundary_count": orientation_boundary_count,
                 "order_boundary_count": order_boundary_count,
-                "raw_mapping_outcome": state.raw_mapping_outcome, "effective_status": state.effective_status,
-                "inherited_barrier_status": state.inherited_barrier_status,
-                "inherited_barrier_reason": state.inherited_barrier_reason,
-                "current_edge_barrier_status": state.current_edge_barrier_status,
-                "current_edge_barrier_reason": state.current_edge_barrier_reason,
-                "resolution_category": "inherited_barrier" if state.inherited_barrier_status else resolution,
-                "psl_line_numbers": line_numbers,
-            })
+            }
+            totals.update(block_totals)
+            totals["blocks_with_no_chain_overlap"] += not components
+            totals["blocks_with_overlapping_alternative_atoms"] += overlapping_atoms > 0
+            totals["target_overlap_conflict_count"] += bool(reuse_intervals)
+            if detailed_audit:
+                resolution = (
+                    "unaligned" if raw_outcome == "unaligned" else
+                    "overlapping_alternatives" if overlapping_atoms else
+                    "target_overlap_conflict" if reuse_intervals else
+                    "source_disjoint_fragments" if len(records) > 1 or len(components) > 1 else
+                    "single_mapping"
+                )
+                block_statistics.append({
+                    **block_totals,
+                    "block_id": block.block_id, "input_block_bases": block.end - block.start,
+                    "raw_psl_record_count": len(records), "source_atom_count": atom_count,
+                    "uniquely_mapped_atom_count": unique_atoms, "overlapping_alternative_atom_count": overlapping_atoms,
+                    "records_source_disjoint": len(records) > 1 and all(
+                        a.q_end <= b.q_start for a, b in pairwise(components)
+                    ),
+                    "target_chromosome_count": len({c.t_name for c in components}),
+                    "relative_orientation_count": len({c.relative_orientation for c in components}),
+                    "target_overlap_conflict": bool(reuse_intervals),
+                    "raw_mapping_outcome": state.raw_mapping_outcome, "effective_status": state.effective_status,
+                    "inherited_barrier_status": state.inherited_barrier_status,
+                    "inherited_barrier_reason": state.inherited_barrier_reason,
+                    "current_edge_barrier_status": state.current_edge_barrier_status,
+                    "current_edge_barrier_reason": state.current_edge_barrier_reason,
+                    "resolution_category": "inherited_barrier" if state.inherited_barrier_status else resolution,
+                    "psl_line_numbers": sorted({record.psl_line_number for record in records}),
+                })
             if not components:
                 unmapped.append(UnmappedEdgeEvidence(child_node_id, parent_node_id, block.block_id,
                     block.chrom, block.start, block.end, "unaligned", "halLiftover PSL returned no mapped component",
@@ -465,29 +478,17 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                             for status in ("unique", "duplicated", "ambiguous", "unaligned")}
         if sum(raw_counts.values()) != len(blocks) or sum(effective_counts.values()) != len(blocks):
             raise ExtractionError("piecewise mapping status counts do not reconcile with input blocks")
-        if sum(int(row["covered_source_bases"]) + int(row["uncovered_source_bases"]) for row in block_statistics) != sum(b.end - b.start for b in blocks):
+        if totals["covered_source_bases"] + totals["uncovered_source_bases"] != sum(b.end - b.start for b in blocks):
             raise ExtractionError("piecewise covered and uncovered source bases do not reconcile")
         statistics = {
             "denominator_definition": "one row per input NodeBlock; source bases are interval-union totals",
             "input_block_count": len(blocks), "raw_mapping_outcome_counts": raw_counts,
             "effective_status_counts": effective_counts,
-            "raw_component_count": sum(int(row["raw_component_count"]) for row in block_statistics),
-            "normalized_distinct_component_count": sum(int(row["normalized_distinct_component_count"]) for row in block_statistics),
-            "distinct_geometric_projection_count": sum(int(row["distinct_geometric_projection_count"]) for row in block_statistics),
-            "component_count": sum(int(row["component_count"]) for row in block_statistics),
-            "covered_source_bases": sum(int(row["covered_source_bases"]) for row in block_statistics),
-            "uncovered_source_bases": sum(int(row["uncovered_source_bases"]) for row in block_statistics),
-            "blocks_with_no_chain_overlap": sum(row["raw_mapping_outcome"] == "unaligned" for row in block_statistics),
-            "blocks_with_overlapping_alternative_atoms": sum(int(row["overlapping_alternative_atom_count"]) > 0 for row in block_statistics),
-            "target_overlap_conflict_count": sum(bool(row["target_overlap_conflict"]) for row in block_statistics),
-            "target_reuse_source_bases": sum(int(row["target_reuse_source_bases"]) for row in block_statistics),
-            "chromosome_boundary_count": sum(int(row["chromosome_boundary_count"]) for row in block_statistics),
-            "orientation_boundary_count": sum(int(row["orientation_boundary_count"]) for row in block_statistics),
-            "order_boundary_count": sum(int(row["order_boundary_count"]) for row in block_statistics),
+            **totals,
         }
         if detailed_audit:
             statistics["blocks"] = block_statistics
-        return self._piecewise_result(tuple(runs), tuple(unmapped), (command,), raw,
+        return self._piecewise_result(runs, unmapped, (command,), raw,
                                       completed.stdout, completed.stderr, tuple(states), statistics,
                                       detailed_audit=detailed_audit)
 
@@ -503,7 +504,7 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
                 ("piecewise_statistics.json", json.dumps(statistics or {}, sort_keys=True, indent=2) + "\n"),
                 ("psl_provenance.json", json.dumps(provenance, sort_keys=True, indent=2) + "\n"),
             )
-        return EdgeExtractionResult(tuple(sorted(runs, key=lambda r: (r.parent_chrom, r.parent_start,
-            r.parent_end, r.child_block_id, r.source_anchor_id))), tuple(unmapped), PIECEWISE_BACKEND,
+        runs.sort(key=lambda r: (r.parent_chrom, r.parent_start, r.parent_end, r.child_block_id, r.source_anchor_id))
+        return EdgeExtractionResult(tuple(runs), tuple(unmapped), PIECEWISE_BACKEND,
             self.tool_versions(), commands, ("PSL record count is not treated as mapping multiplicity",),
             artifacts, states, statistics or {})

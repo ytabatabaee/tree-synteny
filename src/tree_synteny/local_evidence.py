@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from array import array
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 
 from .extract import _IntervalIndex
+from .models import NodeBlock
 from .projection import PLACEMENT_CONFLICTS, clip_issues, union_intervals
 from .reconcile import CONFLICT_REASONS, summarize_local_evidence
 from .utils import effective_status, project_interval
@@ -16,16 +18,69 @@ def family_eligible(piece):
             and piece.mapping_status not in {"ambiguous", "unaligned"})
 
 
+class _EvidenceRanges:
+    """Store a sorted, disjoint block partition without one Python object per row."""
+
+    __slots__ = ("annotations", "codes", "ends", "key", "starts")
+
+    def __init__(self, key, annotations):
+        self.key = key
+        self.annotations = annotations
+        self.starts = array("Q")
+        self.ends = array("Q")
+        self.codes = array("I")
+
+    def accepts(self, row):
+        return row.end < 2**64 and (not self.ends or self.ends[-1] <= row.start)
+
+    def append(self, row, code):
+        self.starts.append(row.start)
+        self.ends.append(row.end)
+        self.codes.append(code)
+
+    def rows(self, first, stop):
+        block, chrom = self.key
+        for index in range(first, stop):
+            node, classification, status = self.annotations[self.codes[index]]
+            yield NodeBlock(block, node, chrom, self.starts[index], self.ends[index], classification, status)
+
+    def query(self, start, end):
+        first = bisect_right(self.ends, start)
+        stop = bisect_left(self.starts, end)
+        return self.rows(first, stop)
+
+
 class LocalEvidence:
     def __init__(self, rows=()):
-        self.by_block = defaultdict(list)
+        indices = {}
+        annotation_ids = {}
+        annotations = []
         for row in rows:
-            self.by_block[row.block_id, row.chrom].append(row)
-        self.indices = {key: _IntervalIndex(rows) for key, rows in self.by_block.items()}
+            key = row.block_id, row.chrom
+            track = indices.get(key)
+            if track is None:
+                track = indices[key] = _EvidenceRanges(key, annotations)
+            if isinstance(track, list):
+                track.append(row)
+                continue
+            if not track.accepts(row):
+                # Older or supplied evidence can be overlapping, unordered or outside 64-bit coordinates.
+                indices[key] = [*track.rows(0, len(track.starts)), row]
+                continue
+            annotation = row.node, row.classification, row.mapping_status
+            code = annotation_ids.get(annotation)
+            if code is None:
+                code = annotation_ids[annotation] = len(annotations)
+                annotations.append(annotation)
+            track.append(row, code)
+        for key, track in indices.items():
+            if isinstance(track, list):
+                indices[key] = _IntervalIndex(track)
+        self.indices = indices
 
     def overlaps(self, block, start, end):
         index = self.indices.get((block.block_id, block.chrom))
-        return sorted(index.query(start, end), key=lambda row: row.start) if index else ()
+        return list(index.query(start, end)) if index else ()
 
     def summarize(self, block, start, end):
         rows = self.overlaps(block, start, end)
