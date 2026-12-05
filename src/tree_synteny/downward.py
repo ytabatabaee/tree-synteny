@@ -23,6 +23,7 @@ from .checkpoints import (
     checkpoint_table,
     read_checkpoint_manifest,
 )
+from .exact_evidence import SUPPORT_FORMAT
 from .io import (
     iter_edge_mapping_runs,
     iter_leaf_occurrences,
@@ -768,6 +769,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
     if compact_output:
         identity["output_mode"] = "compact"
     block_aware = common_identity.get("reconciliation_policy") == "block-aware"
+    compact_evidence = compact_output and block_aware
     inputs = _input_tables(plan, directories, manifests, block_aware)
     final = output / "downward"
     # On resume, validate the inputs to the saved calculation without parsing
@@ -856,19 +858,20 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
                 writers[prefix + "breakpoints.json"] = lambda p, source=scratch / f"{node}.json": source.replace(p)
             for name, value in (("lineage.json", lineage), ("statistics.json", stats)):
                 writers[prefix + name] = lambda p, value=value: _write_json(p, value)
-            for child in by_parent.get(node, ()):
-                child_pieces, child_lineage = refinements[child]
-                writers[f"nodes/{child}/parent_edge_runs.tsv"] = (
-                    lambda p, runs=edges[node, child], ps=child_pieces, ls=child_lineage:
-                    write_edge_mapping_runs(p, _iter_clipped_runs(runs, ps, ls))
-                )
+            if not compact_evidence:
+                for child in by_parent.get(node, ()):
+                    child_pieces, child_lineage = refinements[child]
+                    writers[f"nodes/{child}/parent_edge_runs.tsv"] = (
+                        lambda p, runs=edges[node, child], ps=child_pieces, ls=child_lineage:
+                        write_edge_mapping_runs(p, _iter_clipped_runs(runs, ps, ls))
+                    )
         del cuts
         minimum = packages[plan.root.node_id].manifest.get("parameters", {}).get("min_block_length", 1)
         family_started = perf_counter()
         _memory_log("building block families")
         writers.update(family_writers(
             packages, refinements, edges, node_order, minimum, scratch=scratch, inputs=inputs,
-            coarse_refinements=coarse_refinements,
+            coarse_refinements=coarse_refinements, compact_evidence=compact_evidence,
         ))
         _memory_log("built block families", started=family_started)
         writers["statistics.json"] = lambda p: _write_json(p, node_rows)
@@ -885,10 +888,9 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
 
         write_started = perf_counter()
         _memory_log("writing downward checkpoint")
-        _write_checkpoint_files(
-            final,
-            wrapped,
-            {"identity": identity, "kind": "downward", "schema_version": DOWNWARD_SCHEMA_VERSION},
-        )
+        manifest = {"identity": identity, "kind": "downward", "schema_version": DOWNWARD_SCHEMA_VERSION}
+        if compact_evidence:
+            manifest["evidence_format"] = SUPPORT_FORMAT
+        _write_checkpoint_files(final, wrapped, manifest)
     _memory_log("published downward checkpoint", started=write_started)
     return node_rows

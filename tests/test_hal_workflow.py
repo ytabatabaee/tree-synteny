@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from tree_synteny import runner, workflow
+from tree_synteny.cli import main
 from tree_synteny.extract import EdgeExtractionResult
+from tree_synteny.families import export_descendants, export_finalized_evidence
 from tree_synteny.final_blocks import _rows, _table, export_final_blocks
 from tree_synteny.io import write_edge_mapping_runs, write_node_blocks
 from tree_synteny.models import EdgeMappingRun
@@ -113,11 +115,26 @@ def test_compact_output_preserves_finalized_blocks_and_reuses_exact_edges(tmp_pa
         workflow.run_hal(hal, output, cfg)
         workflow.run_hal(hal, output, cfg, resume=True)
 
+    generated = {"edge_support.tsv": "edge-support", "unresolved.tsv": "unresolved", "unmapped.tsv": "unmapped"}
+    assert (compact / "downward/exact_support.sqlite").is_file()
     for package in ("downward", "final"):
         assert (compact / package / "COMPLETE").is_file()
         for path in (full / package).rglob("*"):
             if path.is_file() and path.name not in {"breakpoints.json", "manifest.json"}:
-                assert (compact / path.relative_to(full)).read_bytes() == path.read_bytes()
+                other = compact / path.relative_to(full)
+                if path.name in generated or path.name == "parent_edge_runs.tsv":
+                    assert not other.exists()
+                    if path.name == "parent_edge_runs.tsv":
+                        other = tmp_path / "audits" / f"{path.parent.name}.tsv"
+                        export_finalized_evidence(compact, other, "edge-runs", child=path.parent.name)
+                    else:
+                        other = tmp_path / "audits" / path.name
+                        assert main(["export-finalized-evidence", "--run-dir", str(compact), "--table",
+                                     generated[path.name], "--output", str(other)]) == 0
+                assert other.read_bytes() == path.read_bytes()
+    export_descendants(full, tmp_path / "full-descendants.tsv")
+    export_descendants(compact, tmp_path / "compact-descendants.tsv")
+    assert (tmp_path / "full-descendants.tsv").read_bytes() == (tmp_path / "compact-descendants.tsv").read_bytes()
     assert any((full / "downward").rglob("breakpoints.json"))
     assert not any((compact / "downward").rglob("breakpoints.json"))
     assert not (compact / "nodes/inner/atomic_intervals.tsv").exists()

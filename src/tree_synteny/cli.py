@@ -333,6 +333,13 @@ def _audit_checkpoints(args):
     return 0
 
 
+def _export_finalized_evidence(args):
+    from .families import export_finalized_evidence
+
+    export_finalized_evidence(args.run_dir, args.output, args.table, child=args.child)
+    return 0
+
+
 def _run_hal_workflow(args: argparse.Namespace) -> int:
     from .workflow import run_hal
     from .workflow_config import load_config
@@ -612,6 +619,13 @@ def build_parser() -> argparse.ArgumentParser:
     descendants.add_argument("--run-dir", required=True)
     descendants.add_argument("--output", required=True)
     descendants.set_defaults(func=_export_descendants)
+
+    evidence = subparsers.add_parser("export-finalized-evidence", help="write one detailed finalization TSV")
+    evidence.add_argument("--run-dir", required=True)
+    evidence.add_argument("--table", required=True, choices=("edge-support", "unresolved", "unmapped", "edge-runs"))
+    evidence.add_argument("--child", help="child node for the edge-runs export")
+    evidence.add_argument("--output", required=True)
+    evidence.set_defaults(func=_export_finalized_evidence)
 
     visualize = subparsers.add_parser("visualize-run", help="render a stored upward/downward run as self-contained HTML")
     visualize.add_argument("--run-dir", required=True)

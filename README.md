@@ -77,7 +77,7 @@ tree-synteny export-descendants --run-dir pilot-output \
   --output pilot-output/descendants.tsv
 ```
 
-The run writes per-node checkpoints under `pilot-output/nodes/`. For the block-family alphabet, use `pilot-output/downward/coarse_families.tsv` and `coarse_blocks.tsv`. The `uncertainty_masks.tsv` table marks excluded intervals within coarse blocks. The fine `families.tsv`, `pieces.tsv`, and `edge_support.tsv` tables describe the evidence behind exact links. The exported `descendants.tsv` gives extant coordinates relative to the highest eligible pieces.
+The run writes per-node checkpoints under `pilot-output/nodes/`. For the block-family alphabet, use `pilot-output/downward/coarse_families.tsv` and `coarse_blocks.tsv`. The `uncertainty_masks.tsv` table marks excluded intervals within coarse blocks. The fine `families.tsv`, `pieces.tsv`, and `edge_support.tsv` tables describe the evidence behind exact links. [Compact runs can export the detailed evidence on demand](docs/DOWNWARD_REFINEMENT.md). The exported `descendants.tsv` gives extant coordinates relative to the highest eligible pieces.
 
 ## Documentation
 

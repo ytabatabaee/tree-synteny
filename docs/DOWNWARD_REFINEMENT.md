@@ -20,7 +20,18 @@ The finalized `downward/` package contains split lineage and breakpoint events p
 
 Compact finalization closes structural coordinates first, then closes the remaining eligibility boundaries. Each coordinate is visited once and carries one structural flag. Detailed output also tracks individual breakpoint origins for its event audit. Enable `TREE_SYNTENY_MEMORY_LOG=1` to see separate timings and memory measurements for boundary indexing and propagation.
 
-Family construction uses a coordinate index to skip refined pieces outside each aligned span. It stores exact clipped coordinates and row references in a temporary SQLite database beside the output. Finalization streams complete support and unresolved rows into the published checkpoint in their original order. The memory log reports support collection, fine and coarse connectivity, and checkpoint writing separately.
+Family construction uses a coordinate index to skip refined pieces outside each aligned span. It stores exact clipped coordinates and row references in SQLite. In compact block-aware runs, the resulting `downward/exact_support.sqlite` retains the clipped coordinates, eligibility, and references into the saved upward edge tables. Leaf projection reads the accepted coarse links directly from SQLite. The upward checkpoints retain the uncertainty and provenance needed to reconstruct detailed evidence.
+
+The full output mode writes the detailed TSVs during finalization. Compact runs can regenerate the same TSV data individually, using the saved upward and downward checkpoints.
+
+```bash
+tree-synteny export-finalized-evidence --run-dir run --table edge-support --output audit/edge_support.tsv
+tree-synteny export-finalized-evidence --run-dir run --table unresolved --output audit/unresolved.tsv
+tree-synteny export-finalized-evidence --run-dir run --table unmapped --output audit/unmapped.tsv
+tree-synteny export-finalized-evidence --run-dir run --table edge-runs --child CHILD --output audit/child-runs.tsv
+```
+
+The memory log reports support collection, fine and coarse connectivity, and checkpoint writing separately.
 
 ## Checkpoint identity
 

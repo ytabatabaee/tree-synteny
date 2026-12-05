@@ -9,6 +9,7 @@ from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .exact_evidence import SUPPORT_DATABASE, coarse_projections, has_index, open_index
 from .projection import union_intervals
 from .runner import CHECKPOINT_SCHEMA_VERSION, _can_reuse, _write_checkpoint_files
 from .utils import project_interval, sha256_file
@@ -47,30 +48,35 @@ def _partition_edges(source, directory, edge_ids):
                     )) + "\n")
 
 
-def _project_edge(path, parents, blocks, parent_node, child_node):
+def _legacy_projections(path):
+    if path.is_file():
+        with path.open() as stream:
+            for row in stream:
+                parent, child, p0, p1, q0, q1, strand = row.rstrip("\n").split("\t")
+                yield parent, child, int(p0), int(p1), int(q0), int(q1), strand
+
+
+def _project_edge(rows, parents, blocks, parent_node, child_node):
     children = defaultdict(list)
     ends = {block: [hi for _, hi in parts] for block, parts in parents.items()}
-    with path.open() as stream:
-        for row in stream:
-            parent, child, p0, p1, q0, q1, strand = row.rstrip("\n").split("\t")
-            if parent not in parents:
-                continue
-            p0, p1, q0, q1 = map(int, (p0, p1, q0, q1))
-            root_family = blocks[parent_node, parent]["coarse_family_id"]
-            target = blocks[child_node, child]
-            if (p1 - p0 != q1 - q0 or strand not in {"+", "-"}
-                    or target["coarse_family_id"] != root_family):
-                raise ValueError("inconsistent exact coarse link in finalized edge support")
-            parts = parents[parent]
-            for i in range(bisect_right(ends[parent], p0), len(parts)):
-                start, end = parts[i]
-                if start >= p1:
-                    break
-                children[child].append(project_interval(max(start, p0), min(end, p1), p0, p1, q0, strand))
+    for parent, child, p0, p1, q0, q1, strand in rows:
+        if parent not in parents:
+            continue
+        root_family = blocks[parent_node, parent]["coarse_family_id"]
+        target = blocks[child_node, child]
+        if (p1 - p0 != q1 - q0 or strand not in {"+", "-"}
+                or target["coarse_family_id"] != root_family):
+            raise ValueError("inconsistent exact coarse link in finalized edge support")
+        parts = parents[parent]
+        for i in range(bisect_right(ends[parent], p0), len(parts)):
+            start, end = parts[i]
+            if start >= p1:
+                break
+            children[child].append(project_interval(max(start, p0), min(end, p1), p0, p1, q0, strand))
     return {block: union_intervals(parts) for block, parts in children.items()}
 
 
-def _leaf_records(plan, blocks, anchors, sources, filters):
+def _leaf_records(plan, blocks, anchors, rows_for_edge, filters):
     wanted = defaultdict(list)
 
     def visit(node, masks):
@@ -97,9 +103,8 @@ def _leaf_records(plan, blocks, anchors, sources, filters):
         if not masks:
             return
         for child in node.children:
-            path = sources[node.node_id, child.node_id]
-            if path.is_file():
-                visit(child, _project_edge(path, masks, blocks, node.node_id, child.node_id))
+            rows = rows_for_edge(node.node_id, child.node_id)
+            visit(child, _project_edge(rows, masks, blocks, node.node_id, child.node_id))
 
     visit(plan.root, {
         row["coarse_block_id"]: [(int(row["start"]), int(row["end"]))] for row in anchors.values()
@@ -123,14 +128,21 @@ def export_final_blocks(output, plan, identity, filters):
             if family in anchors:
                 raise ValueError(f"multiple root anchors for coarse family {family}")
             anchors[family] = row
-    edges = {(step.node_id, child): i for i, (step, child) in enumerate(
-        (step, child) for step in plan.steps for child in (step.left_child, step.right_child)
-    )}
-    with TemporaryDirectory(prefix="ts-final-", dir=output) as temp:
-        directory = Path(temp)
-        _partition_edges(finalized / "edge_support.tsv", directory, edges)
-        sources = {key: directory / str(i) for key, i in edges.items()}
-        projected = _leaf_records(plan, blocks, anchors, sources, filters)
+    database = finalized / SUPPORT_DATABASE
+    if has_index(finalized):
+        with open_index(database) as connection:
+            projected = _leaf_records(plan, blocks, anchors,
+                                      lambda parent, child: coarse_projections(connection, parent, child), filters)
+    else:
+        edges = {(step.node_id, child): i for i, (step, child) in enumerate(
+            (step, child) for step in plan.steps for child in (step.left_child, step.right_child)
+        )}
+        with TemporaryDirectory(prefix="ts-final-", dir=output) as temp:
+            directory = Path(temp)
+            _partition_edges(finalized / "edge_support.tsv", directory, edges)
+            projected = _leaf_records(plan, blocks, anchors,
+                                      lambda parent, child: _legacy_projections(directory / str(edges[parent, child])),
+                                      filters)
     internal = {step.node_id for step in plan.steps}
     per_leaf = {node: [] for node in plan.node_to_hal if node not in internal}
     for family, records in projected.items():

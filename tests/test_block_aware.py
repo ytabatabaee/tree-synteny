@@ -16,7 +16,7 @@ from tree_synteny.downward import (
     close_boundary_partitions,
     refine_tree,
 )
-from tree_synteny.families import export_descendants
+from tree_synteny.families import export_descendants, export_finalized_evidence
 from tree_synteny.io import (
     read_leaf_occurrences,
     read_node_blocks,
@@ -614,12 +614,15 @@ def test_multilevel_saved_coordinates_family_identity_and_compact_parity(tmp_pat
         run_tree(**args, config=replace(config, resume=True))
         assert snapshot == {name: (downward / name).read_bytes() for name in snapshot}
         if compact:
+            verbose = {"breakpoints.json", "manifest.json", "edge_support.tsv", "unresolved.tsv", "unmapped.tsv",
+                       "parent_edge_runs.tsv"}
             exact = {path.relative_to(downward): path.read_bytes() for path in downward.rglob("*")
-                     if path.is_file() and path.name not in {"breakpoints.json", "manifest.json"}}
+                     if path.is_file() and path.name not in verbose}
             refine_tree(**{key: args[key] for key in ("tree_path", "node_map_path", "output_dir")},
                         compact_output=True)
             assert not any(downward.rglob("breakpoints.json"))
             assert exact == {name: (downward / name).read_bytes() for name in exact}
+            export_descendants(out, export)
         payloads.append((snapshot, export.read_bytes()))
         root = read_node_blocks(downward / "nodes/P/blocks.tsv")
         lazy = [r for block in root for r in get_descendant_occurrences(out, "P", block.block_id)]
@@ -639,7 +642,11 @@ def test_multilevel_saved_coordinates_family_identity_and_compact_parity(tmp_pat
         )
         anchored = rows(downward / "families.tsv")
         assert any(r["scope"] == "clade" and r["anchor_nodes"] == "N" for r in anchored)
-        assert any(r["child_chrom"] == "local" for r in rows(downward / "unmapped.tsv"))
+        unmapped = downward / "unmapped.tsv"
+        if compact:
+            unmapped = out / "unmapped.tsv"
+            export_finalized_evidence(out, unmapped, "unmapped")
+        assert any(r["child_chrom"] == "local" for r in rows(unmapped))
     assert payloads[0] == payloads[1]
     assert occurrences[0] == occurrences[1]
 
