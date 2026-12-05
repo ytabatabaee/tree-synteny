@@ -15,6 +15,7 @@ from time import perf_counter
 
 from .ancestry import AncestryReader, clip_leaf, finalized_checkpoint, project_leaf_link
 from .block_inputs import PairedComponent, stable_id
+from .checkpoints import open_table
 from .extract import _IntervalIndex
 from .local_evidence import family_eligible
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
@@ -34,7 +35,7 @@ def _table(path, fields, rows):
 
 
 def _rows(path):
-    with Path(path).open(newline="", encoding="utf-8") as stream:
+    with open_table(path) as stream:
         yield from csv.DictReader(stream, delimiter="\t")
 
 
@@ -302,7 +303,7 @@ def _support_rows(database, edge_runs, piece_keys, disconnected, coarse_links):
             yield row
 
 
-def family_writers(packages, refinements, edges, node_order, min_length, *, scratch, coarse_refinements=None):
+def family_writers(packages, refinements, edges, node_order, min_length, *, scratch, inputs, coarse_refinements=None):
     """Build families using disk-backed exact support and compact in-memory graph state."""
     block_aware = coarse_refinements is not None
     pieces, origins = {}, {}
@@ -402,9 +403,9 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, scra
                 by_block[run.child_block_id].append((run.child_start, run.child_end))
             absent = set()
             for side in ("left", "right"):
-                path = packages[parent].path / f"{side}_unmapped_edge_evidence.tsv"
-                if path.exists():
-                    for row in _rows(path):
+                table = inputs[parent].get(f"{side}_unmapped_edge_evidence.tsv")
+                if table is not None:
+                    for row in _rows(table):
                         if row["child_node"] == child:
                             absent.add(row["child_block_id"])
                             yield row

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from array import array
+from bisect import bisect_right
 from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
@@ -15,6 +17,12 @@ from tempfile import TemporaryDirectory
 from textwrap import indent
 from time import perf_counter
 
+from .checkpoints import (
+    CheckpointError,
+    CheckpointTable,
+    checkpoint_table,
+    read_checkpoint_manifest,
+)
 from .io import (
     iter_edge_mapping_runs,
     iter_leaf_occurrences,
@@ -29,7 +37,7 @@ from .io import (
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import RefinedPieces, index_issues
-from .utils import accepted_mapping, log_memory_phase, project_interval, sha256_file
+from .utils import accepted_mapping, log_memory_phase
 
 DOWNWARD_SCHEMA_VERSION = "7"
 DOWNWARD_POLICY_VERSION = "7"
@@ -399,17 +407,75 @@ class _BoundaryInterval:
     block_id: str
 
 
-@dataclass(frozen=True, slots=True)
-class _BoundaryLink:
-    start: int
-    end: int
-    target: tuple[str, str]
-    target_start: int
-    strand: str
+class _BoundaryLinks:
+    """Point queries over closed mapping endpoints, stored in parallel arrays."""
 
-    # The interval index uses this as a tie-breaker. Boundary closure has no
-    # use for the alignment record's identity.
-    block_id = ""
+    __slots__ = ("ends", "max_ends", "starts", "target_ids", "target_starts")
+
+    def __init__(self):
+        self.starts = array("Q")
+        self.ends = array("Q")
+        self.target_starts = array("Q")
+        self.target_ids = array("q")
+
+    def append(self, start, end, target_start, target_id):
+        if isinstance(self.starts, array) and max(end, target_start) >= 2**64:
+            # Supplied mappings can use Python integers beyond HAL's coordinate range.
+            self.starts = list(self.starts)
+            self.ends = list(self.ends)
+            self.target_starts = list(self.target_starts)
+        self.starts.append(start)
+        self.ends.append(end)
+        self.target_starts.append(target_start)
+        self.target_ids.append(target_id)
+
+    def build(self):
+        order = sorted(range(len(self.starts)), key=self.starts.__getitem__)
+
+        def reorder(column, indices):
+            values = (column[index] for index in indices)
+            return array(column.typecode, values) if isinstance(column, array) else list(values)
+
+        self.starts = reorder(self.starts, order)
+        self.ends = reorder(self.ends, order)
+        self.target_starts = reorder(self.target_starts, order)
+        self.target_ids = reorder(self.target_ids, order)
+        del order
+        self.max_ends = self.ends[:]
+
+        def subtree_max(first, stop):
+            mid = (first + stop) // 2
+            high = self.ends[mid]
+            if first < mid:
+                high = max(high, subtree_max(first, mid))
+            if mid + 1 < stop:
+                high = max(high, subtree_max(mid + 1, stop))
+            self.max_ends[mid] = high
+            return high
+
+        if self.ends:
+            subtree_max(0, len(self.ends))
+
+    def images(self, point):
+        # Starts are sorted. Each subtree also stores its maximum endpoint
+        # so even a long, overlapping interval cannot force a linear scan.
+        last = bisect_right(self.starts, point)
+        pending = [(0, len(self.starts))] if last else []
+        while pending:
+            first, stop = pending.pop()
+            mid = (first + stop) // 2
+            if self.max_ends[mid] < point:
+                continue
+            if mid < last:
+                end = self.ends[mid]
+                if point <= end:
+                    code = self.target_ids[mid]
+                    offset = point - self.starts[mid] if code > 0 else end - point
+                    yield abs(code) - 1, self.target_starts[mid] + offset
+                if mid + 1 < min(stop, last):
+                    pending.append((mid + 1, stop))
+            if first < mid:
+                pending.append((first, mid))
 
 
 def _boundary_indexes(packages, edges):
@@ -426,34 +492,39 @@ def _boundary_indexes(packages, edges):
 
     started = perf_counter()
     _memory_log("indexing accepted boundary mappings")
-    links = defaultdict(list)
-    sequence_keys = {}
+    links = []
+    sequence_keys = []
+    sequence_ids = {}
+
+    def sequence_id(key):
+        index = sequence_ids.get(key)
+        if index is None:
+            index = sequence_ids[key] = len(sequence_keys)
+            sequence_keys.append(key)
+            links.append(_BoundaryLinks())
+        return index
+
     for runs in edges.values():
         for run in runs:
             if not accepted_mapping(run):
                 continue
-            child = (run.child_node, run.child_chrom)
-            parent = (run.parent_node, run.parent_chrom)
-            child = sequence_keys.setdefault(child, child)
-            parent = sequence_keys.setdefault(parent, parent)
-            links[child].append(
-                _BoundaryLink(run.child_start, run.child_end + 1, parent, run.parent_start, run.strand),
-            )
-            links[parent].append(
-                _BoundaryLink(run.parent_start, run.parent_end + 1, child, run.child_start, run.strand),
-            )
-    link_idx = {key: _IntervalIndex(links.pop(key)) for key in tuple(links)}
+            child = sequence_id((run.child_node, run.child_chrom))
+            parent = sequence_id((run.parent_node, run.parent_chrom))
+            direction = 1 if run.strand == "+" else -1
+            links[child].append(run.child_start, run.child_end, run.parent_start, direction * (parent + 1))
+            links[parent].append(run.parent_start, run.parent_end, run.child_start, direction * (child + 1))
+    for index in links:
+        index.build()
     _memory_log("indexed accepted boundary mappings", started=started)
-    return block_idx, link_idx
+    return block_idx, (dict(zip(sequence_keys, links, strict=True)), sequence_keys)
 
 
 def _boundary_images(link_idx, key, point):
-    index = link_idx.get(key)
-    if index is None:
-        return
-    for link in index.query(point, point + 1):
-        image, _ = project_interval(point, point, link.start, link.end - 1, link.target_start, link.strand)
-        yield link.target, image
+    links, sequence_keys = link_idx
+    index = links.get(key)
+    if index is not None:
+        for target, image in index.images(point):
+            yield sequence_keys[target], image
 
 
 def _boundary_seeds(packages, eligibility_cuts, *, structural):
@@ -560,15 +631,15 @@ def _structural_cuts(packages, cuts, origins):
     }
 
 
-def _occurrence_writers(prefix, directory, pieces, lineage):
+def _occurrence_writers(prefix, tables, pieces, lineage):
     def write_nodes(path):
         index = RefinedPieces(pieces, lineage)
-        rows = iter_node_occurrences(directory / "node_occurrences.tsv")
+        rows = iter_node_occurrences(tables["node_occurrences.tsv"])
         write_node_occurrences(path, _split_node_occurrences(rows, index))
 
     def write_leaves(path):
         index = RefinedPieces(pieces, lineage)
-        rows = iter_leaf_occurrences(directory / "leaf_occurrences.tsv")
+        rows = iter_leaf_occurrences(tables["leaf_occurrences.tsv"])
         write_leaf_occurrences(path, _split_leaf_occurrences(rows, index))
 
     return {prefix + "node_occurrences.tsv": write_nodes,
@@ -589,34 +660,58 @@ def _memory_log(phase, *, started=None):
 class _StoredEdgeRuns:
     """Replay the same immutable edge evidence without retaining provenance in RAM."""
 
-    runs_path: Path
-    issues_path: Path
+    runs_path: Path | CheckpointTable
+    issues_path: Path | CheckpointTable
 
     def __iter__(self):
         issues = index_issues(read_projection_issues(self.issues_path))
         yield from apply_placement_conflicts(iter_edge_mapping_runs(self.runs_path), issues)
 
 
-def _edge_sources(plan, packages, scratch, block_aware):
+def _input_tables(plan, directories, manifests, block_aware):
+    internal = {step.node_id for step in plan.steps}
+    inputs = {}
+    for node, directory in directories.items():
+        required = ["blocks.tsv", "node_occurrences.tsv", "leaf_occurrences.tsv"]
+        optional = []
+        if node in internal:
+            required.extend(("left_edge_runs.tsv", "right_edge_runs.tsv"))
+            optional.extend(("left_unmapped_edge_evidence.tsv", "right_unmapped_edge_evidence.tsv"))
+            if block_aware:
+                required.append("projection_issues.tsv")
+        if block_aware:
+            optional.append("local_evidence.tsv")
+        inputs[node] = {name: checkpoint_table(directory, manifests[node], name) for name in required}
+        for name in optional:
+            if (table := checkpoint_table(directory, manifests[node], name, required=False)) is not None:
+                inputs[node][name] = table
+    return inputs
+
+
+def _edge_sources(plan, inputs, scratch, block_aware):
     from .block_inputs import normalize_edge_runs
     from .runner import _link_or_copy
 
     edges = {}
     for ordinal, step in enumerate(plan.steps):
-        directory = packages[step.node_id].path
+        tables = inputs[step.node_id]
         if block_aware:
-            issues = scratch / f"{ordinal}.issues.tsv"
-            _link_or_copy(directory / "projection_issues.tsv", issues)
+            directory = scratch / f"edge-{ordinal}"
+            directory.mkdir()
+            issues = tables["projection_issues.tsv"]
+            snapshot = directory / issues.path.name
+            _link_or_copy(issues.path, snapshot)
+            issues = replace(issues, path=snapshot)
         for side, child in (("left", step.left_child), ("right", step.right_child)):
-            path = directory / f"{side}_edge_runs.tsv"
+            table = tables[f"{side}_edge_runs.tsv"]
             if block_aware:
                 # Checkpoints may be replaced atomically. Hold an immutable
                 # snapshot so every pass sees the same run ordinals.
-                snapshot = scratch / f"{ordinal}.{side}.tsv"
-                _link_or_copy(path, snapshot)
-                runs = _StoredEdgeRuns(snapshot, issues)
+                snapshot = directory / table.path.name
+                _link_or_copy(table.path, snapshot)
+                runs = _StoredEdgeRuns(replace(table, path=snapshot), issues)
             else:
-                runs = normalize_edge_runs(iter_edge_mapping_runs(path))
+                runs = normalize_edge_runs(iter_edge_mapping_runs(table))
             edges[step.node_id, child] = runs
             _memory_log(f"prepared edge {child} → {step.node_id}")
     return edges
@@ -630,25 +725,23 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
     """
     from .runner import (
         CHECKPOINT_SCHEMA_VERSION,
-        CheckpointError,
+        NodePackage,
         _validate_output_checksums,
         _write_checkpoint_files,
-        load_package,
     )
     from .tree import build_traversal_plan
 
     output = Path(output_dir)
     plan = build_traversal_plan(tree_path, node_map_path)
-    _memory_log("loading upward checkpoint blocks")
-    packages = {
-        node: load_package(output / "nodes" / node, node, genome, blocks_only=True)
-        for node, genome in plan.node_to_hal.items()
-    }
-    _memory_log("loaded upward checkpoint blocks")
-    for package in packages.values():
-        if package.manifest.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+    _memory_log("loading upward checkpoint manifests")
+    directories = {node: output / "nodes" / node for node in plan.node_to_hal}
+    manifests, input_checksums = {}, {}
+    for node, path in sorted(directories.items()):
+        manifests[node], input_checksums[node] = read_checkpoint_manifest(path)
+    for manifest in manifests.values():
+        if manifest.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
             raise CheckpointError("stale upward checkpoint schema for downward refinement")
-        identity = package.manifest.get("run_identity", {})
+        identity = manifest.get("run_identity", {})
         if identity.get("downward") != downward_identity():
             raise CheckpointError(
                 "stale upward policy: downward refinement requires local eligibility closure"
@@ -658,16 +751,13 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             or identity.get("node_map_sha256") != plan.node_map_sha256
         ):
             raise CheckpointError("stale downward tree/node-map identity")
-    input_checksums = {
-        node: sha256_file(p.path / "manifest.json") for node, p in sorted(packages.items())
-    }
-    common_identity = packages[plan.root.node_id].manifest["run_identity"]
-    for package in packages.values():
-        if package.manifest["run_identity"] != common_identity:
+    common_identity = manifests[plan.root.node_id]["run_identity"]
+    for manifest in manifests.values():
+        if manifest["run_identity"] != common_identity:
             raise CheckpointError("stale mixed upward run identities")
     for step in plan.steps:
         expected = {child: input_checksums[child] for child in (step.left_child, step.right_child)}
-        if packages[step.node_id].manifest.get("input_checkpoint_checksums") != expected:
+        if manifests[step.node_id].get("input_checkpoint_checksums") != expected:
             raise CheckpointError("stale upward child checkpoint identity")
     identity = {
         **downward_identity(),
@@ -677,8 +767,11 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
     }
     if compact_output:
         identity["output_mode"] = "compact"
+    block_aware = common_identity.get("reconciliation_policy") == "block-aware"
+    inputs = _input_tables(plan, directories, manifests, block_aware)
     final = output / "downward"
-    # Validate the entire existing tree before writing anything on resume.
+    # On resume, validate the inputs to the saved calculation without parsing
+    # their rows. Completed downward artifacts still receive a full check.
     if resume and (final / "COMPLETE").exists():
         manifest = json.loads((final / "manifest.json").read_text())
         if (
@@ -687,20 +780,29 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             or manifest.get("identity") != identity
         ):
             raise CheckpointError("stale downward checkpoint identity")
+        for tables in inputs.values():
+            for table in tables.values():
+                table.verify()
         _validate_output_checksums(final, manifest)
         return json.loads((final / "statistics.json").read_text())
     from .families import family_writers
 
-    block_aware = common_identity.get("reconciliation_policy") == "block-aware"
+    _memory_log("loading checked upward block tables")
+    packages = {
+        node: NodePackage(node, genome, directories[node],
+                          tuple(iter_node_blocks(inputs[node]["blocks.tsv"])), (), (), manifests[node])
+        for node, genome in plan.node_to_hal.items()
+    }
+    _memory_log("loaded upward checkpoint blocks")
     evidence = {}
-    for node, package in packages.items():
-        if block_aware:
-            path = package.path / "local_evidence.tsv"
-            evidence[node] = LocalEvidence(iter_node_blocks(path) if path.exists() else ())
+    if block_aware:
+        for node, tables in inputs.items():
+            table = tables.get("local_evidence.tsv")
+            evidence[node] = LocalEvidence(iter_node_blocks(table) if table is not None else ())
     _memory_log("indexed local evidence")
     with TemporaryDirectory(prefix=".downward-events-", dir=output) as temporary:
         scratch = Path(temporary)
-        edges = _edge_sources(plan, packages, scratch, block_aware)
+        edges = _edge_sources(plan, inputs, scratch, block_aware)
         seeds = {node: local.eligibility_cuts(packages[node].blocks) for node, local in evidence.items()}
         _memory_log("starting boundary closure")
         cut_origins = structural = None
@@ -749,7 +851,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             node_rows.append(stats)
             prefix = f"nodes/{node}/"
             writers[prefix + "blocks.tsv"] = lambda p, rows=pieces: write_node_blocks(p, rows)
-            writers.update(_occurrence_writers(prefix, package.path, pieces, lineage))
+            writers.update(_occurrence_writers(prefix, inputs[node], pieces, lineage))
             if not compact_output:
                 writers[prefix + "breakpoints.json"] = lambda p, source=scratch / f"{node}.json": source.replace(p)
             for name, value in (("lineage.json", lineage), ("statistics.json", stats)):
@@ -765,7 +867,8 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
         family_started = perf_counter()
         _memory_log("building block families")
         writers.update(family_writers(
-            packages, refinements, edges, node_order, minimum, scratch=scratch, coarse_refinements=coarse_refinements,
+            packages, refinements, edges, node_order, minimum, scratch=scratch, inputs=inputs,
+            coarse_refinements=coarse_refinements,
         ))
         _memory_log("built block families", started=family_started)
         writers["statistics.json"] = lambda p: _write_json(p, node_rows)

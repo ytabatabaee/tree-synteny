@@ -9,6 +9,7 @@ from itertools import pairwise
 from pathlib import Path
 from sys import intern
 
+from .checkpoints import CheckpointTable, open_table
 from .models import (
     AlignmentRun,
     AncestralBlock,
@@ -268,8 +269,8 @@ def read_parent_runs(path: str | Path) -> list[ParentMappedRun]:
     return records
 
 
-def iter_node_blocks(path: str | Path) -> Iterable[NodeBlock]:
-    with Path(path).open(newline="", encoding="utf-8") as handle:
+def iter_node_blocks(path: str | Path | CheckpointTable) -> Iterable[NodeBlock]:
+    with open_table(path) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
             raise ValueError("input has no header")
@@ -295,8 +296,8 @@ def read_node_blocks(path: str | Path) -> list[NodeBlock]:
     return list(iter_node_blocks(path))
 
 
-def iter_node_occurrences(path: str | Path) -> Iterable[NodeBlockOccurrence]:
-    with Path(path).open(newline="", encoding="utf-8") as handle:
+def iter_node_occurrences(path: str | Path | CheckpointTable) -> Iterable[NodeBlockOccurrence]:
+    with open_table(path) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
             raise ValueError("input has no header")
@@ -324,8 +325,8 @@ def read_node_occurrences(path: str | Path) -> list[NodeBlockOccurrence]:
     return list(iter_node_occurrences(path))
 
 
-def iter_leaf_occurrences(path: str | Path) -> Iterable[LeafOccurrence]:
-    with Path(path).open(newline="", encoding="utf-8") as handle:
+def iter_leaf_occurrences(path: str | Path | CheckpointTable) -> Iterable[LeafOccurrence]:
+    with open_table(path) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
             raise ValueError("input has no header")
@@ -367,8 +368,8 @@ def read_reconciled_occurrences(path: str | Path) -> list[ReconciledOccurrence]:
         ]
 
 
-def iter_edge_mapping_runs(path: str | Path) -> Iterable[EdgeMappingRun]:
-    with Path(path).open(newline="", encoding="utf-8") as handle:
+def iter_edge_mapping_runs(path: str | Path | CheckpointTable) -> Iterable[EdgeMappingRun]:
+    with open_table(path) as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
             raise ValueError("input has no header")
@@ -578,8 +579,8 @@ def write_projection_issues(path, rows: Iterable[ProjectionIssue]) -> None:
     _write_dataclasses(path, rows, list(ProjectionIssue.__dataclass_fields__))
 
 
-def read_projection_issues(path: Path) -> list[ProjectionIssue]:
-    with path.open(newline="", encoding="utf-8") as stream:
+def read_projection_issues(path: Path | CheckpointTable) -> list[ProjectionIssue]:
+    with open_table(path) as stream:
         return [
             ProjectionIssue(**{key: int(value) if key in {"start", "end"} else value
                                for key, value in row.items()})

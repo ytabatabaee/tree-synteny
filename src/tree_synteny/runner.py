@@ -16,6 +16,7 @@ from errno import EACCES, EMLINK, ENOSYS, EOPNOTSUPP, EPERM, EXDEV
 from pathlib import Path
 
 from . import __version__
+from .checkpoints import CheckpointError, checkpoint_table, read_checkpoint_manifest
 from .extract import (
     EdgeExtractionResult,
     EdgeExtractor,
@@ -66,11 +67,6 @@ from .reconcile import (
 )
 from .tree import TraversalPlan, build_traversal_plan
 from .utils import effective_status, log_memory_phase, sha256_file
-
-
-class CheckpointError(RuntimeError):
-    """Raised for stale, incomplete, or invalid checkpoint packages."""
-
 
 CHECKPOINT_SCHEMA_VERSION = "0.14.0"
 
@@ -1174,6 +1170,12 @@ def _validate_output_checksums(path: Path, manifest: dict[str, object]) -> None:
             raise CheckpointError(f"checksum mismatch for {target}")
 
 
+def audit_checkpoint(path: Path) -> None:
+    """Verify every table recorded by a completed checkpoint."""
+    manifest, _ = read_checkpoint_manifest(path)
+    _validate_output_checksums(path, manifest)
+
+
 def _forced_nodes(plan: TraversalPlan, force_node: str | None) -> set[str]:
     if force_node is None:
         return set()
@@ -1241,10 +1243,11 @@ def _write_tree_statistics(output: Path, plan: TraversalPlan) -> None:
     class_rows = []
     rejection_rows = []
     for step in plan.steps:
-        summary_path = output / "nodes" / step.node_id / "summary.json"
-        if not summary_path.exists():
-            continue
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        directory = output / "nodes" / step.node_id
+        manifest, _ = read_checkpoint_manifest(directory)
+        table = checkpoint_table(directory, manifest, "summary.json")
+        with table.open_text() as stream:
+            summary = json.load(stream)
         stats = dict(summary.get("node_statistics", {})); stats["node"] = step.node_id
         rows.append(stats)
         for classification, count in sorted(stats.get("classification_counts", {}).items()):

@@ -45,7 +45,7 @@ from .reconcile import (
     checksum,
     reconcile_node,
 )
-from .runner import RunTreeConfig, init_leaf_packages, run_tree
+from .runner import RunTreeConfig, audit_checkpoint, init_leaf_packages, run_tree
 from .source_diagnostic import source_aware_liftover
 from .tree import build_traversal_plan
 
@@ -326,6 +326,13 @@ def _refine_downward(args):
     return 0
 
 
+def _audit_checkpoints(args):
+    for directory in args.checkpoints:
+        audit_checkpoint(directory)
+        print(f"verified {directory}", flush=True)
+    return 0
+
+
 def _run_hal_workflow(args: argparse.Namespace) -> int:
     from .workflow import run_hal
     from .workflow_config import load_config
@@ -596,6 +603,10 @@ def build_parser() -> argparse.ArgumentParser:
     query.add_argument("--end", type=int)
     query.set_defaults(func=_query_descendants)
     downward.set_defaults(func=_refine_downward)
+
+    checkpoints = subparsers.add_parser("audit-checkpoints", help="verify every file listed in checkpoint manifests")
+    checkpoints.add_argument("checkpoints", nargs="+", type=Path, metavar="CHECKPOINT")
+    checkpoints.set_defaults(func=_audit_checkpoints)
 
     descendants = subparsers.add_parser("export-descendants", help="stream exact family descendant support as TSV")
     descendants.add_argument("--run-dir", required=True)

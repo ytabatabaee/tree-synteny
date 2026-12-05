@@ -5,11 +5,13 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from itertools import pairwise
+from random import Random
 from types import SimpleNamespace
 
 import pytest
 from test_tree_runner import write_pilot_inputs
 
+from tree_synteny.checkpoints import CheckpointTable
 from tree_synteny.cli import main
 from tree_synteny.downward import (
     _boundary_images,
@@ -34,6 +36,7 @@ from tree_synteny.io import (
 from tree_synteny.models import EdgeMappingRun, NodeBlock
 from tree_synteny.projection import ProjectionIssue
 from tree_synteny.runner import CheckpointError, RunTreeConfig, run_tree
+from tree_synteny.utils import accepted_mapping, sha256_file
 
 
 def block(name="b", node="child", chrom="q", start=0, end=100):
@@ -93,7 +96,8 @@ def test_edge_sources_replay_clipped_provenance_and_boundary_images(tmp_path):
         issue_path, [ProjectionIssue("child", "b", "occ", "1", "child", "p", 20, 40, "target_reuse")],
     )
     plan = SimpleNamespace(steps=[SimpleNamespace(node_id="parent", left_child="child", right_child="sibling")])
-    edges = _edge_sources(plan, {"parent": SimpleNamespace(path=directory)}, scratch, block_aware=True)
+    inputs = {"parent": {p.name: CheckpointTable(p, sha256_file(p)) for p in (left, right, issue_path)}}
+    edges = _edge_sources(plan, inputs, scratch, block_aware=True)
     for path in (left, issue_path):
         replacement = path.with_suffix(".replacement")
         replacement.touch()
@@ -128,6 +132,38 @@ def test_edge_sources_replay_clipped_provenance_and_boundary_images(tmp_path):
         ("alignment:80-100", "q1", 80), ("alignment:0-60", "q1", 40),
         ("alignment:0-60", "q1", 0), ("", "q2", 0),
     ]
+
+
+def test_packed_boundary_links_match_inclusive_coordinates_in_both_directions():
+    random = Random(193)
+    runs = [run(child_end=300, parent_end=300), run(child_end=300, parent_end=300)]
+    for ordinal in range(200):
+        child_start = random.randrange(250)
+        parent_start = random.randrange(250)
+        length = random.randrange(1, 25)
+        runs.append(run(
+            child_start=child_start, child_end=child_start + length,
+            parent_start=parent_start, parent_end=parent_start + length,
+            child_chrom=random.choice(("q", "q2")), parent_chrom=random.choice(("p", "p2")),
+            strand=random.choice(("+", "-")), status="unaligned" if ordinal % 7 == 0 else "unique",
+        ))
+    limit = 2**64
+    runs.append(run(child_start=limit - 50, child_end=limit, parent_start=500, parent_end=550, strand="-"))
+    _, links = _boundary_indexes({}, {("parent", "child"): runs})
+    for key, forward in [(("child", "q"), True), (("child", "q2"), True),
+                         (("parent", "p"), False), (("parent", "p2"), False)]:
+        for point in (*range(301), 500, 510, 550, limit - 50, limit - 1, limit):
+            expected = []
+            for row in runs:
+                if not accepted_mapping(row):
+                    continue
+                if forward and row.child_chrom == key[1] and row.child_start <= point <= row.child_end:
+                    offset = point - row.child_start if row.strand == "+" else row.child_end - point
+                    expected.append((("parent", row.parent_chrom), row.parent_start + offset))
+                if not forward and row.parent_chrom == key[1] and row.parent_start <= point <= row.parent_end:
+                    offset = point - row.parent_start if row.strand == "+" else row.parent_end - point
+                    expected.append((("child", row.child_chrom), row.child_start + offset))
+            assert sorted(_boundary_images(links, key, point)) == sorted(expected)
 
 
 @pytest.mark.parametrize("strand,expected", [("+", 30), ("-", 70)])
@@ -415,6 +451,35 @@ def test_stale_upward_policy_rejected(tmp_path):
             output_dir=output,
             config=replace(config, downward_refinement=True, resume=True),
         )
+
+
+def test_finalization_checks_required_inputs_and_full_audit_checks_archives(tmp_path, capsys):
+    tree, node_map, leaves, mappings = write_pilot_inputs(tmp_path)
+    output = tmp_path / "run"
+    args = {"tree_path": tree, "node_map_path": node_map, "output_dir": output}
+    run_tree(**args, leaf_blocks=leaves, config=RunTreeConfig(
+        min_block_length=1, fake_mappings=str(mappings), reconciliation_policy="block-aware",
+    ))
+    checkpoint = output / "nodes/root"
+    assert main(["audit-checkpoints", str(checkpoint)]) == 0
+    archive = checkpoint / "atomic_intervals.tsv"
+    archive.write_bytes(archive.read_bytes() + b"archived diagnostic altered\n")
+    refine_tree(**args)
+    saved = snapshot(output / "downward")
+    with pytest.raises(SystemExit) as error:
+        main(["audit-checkpoints", str(checkpoint)])
+    assert error.value.code == 2
+    assert "checksum mismatch" in capsys.readouterr().err
+
+    runs = checkpoint / "left_edge_runs.tsv"
+    rows = runs.read_bytes()
+    assert len(rows.splitlines()) > 1
+    runs.write_bytes(rows + rows.splitlines(keepends=True)[-1])
+    with pytest.raises(CheckpointError, match="checksum mismatch.*left_edge_runs.tsv"):
+        refine_tree(**args)
+    with pytest.raises(CheckpointError, match="checksum mismatch.*left_edge_runs.tsv"):
+        refine_tree(**args, resume=True)
+    assert snapshot(output / "downward") == saved
 
 
 def test_downward_identity_versions_are_explicit():

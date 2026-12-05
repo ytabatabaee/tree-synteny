@@ -24,4 +24,10 @@ Family construction uses a coordinate index to skip refined pieces outside each 
 
 ## Checkpoint identity
 
-The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Resume validates the upward inputs and finalized outputs.
+The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Finalization checks the upward manifest chain and verifies each required TSV as it reads it for the first time. Resume verifies the same input tables and the completed downward outputs.
+
+For a full integrity audit that also covers archived reports and provenance, pass the completed checkpoint directories to `audit-checkpoints`.
+
+```bash
+tree-synteny audit-checkpoints run/nodes/* run/downward run/final
+```
