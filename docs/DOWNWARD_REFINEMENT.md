@@ -37,6 +37,10 @@ The memory log reports support collection, fine and coarse connectivity, and che
 
 The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Finalization checks the upward manifest chain and verifies each required TSV as it reads it for the first time. Resume verifies the same input tables and the completed downward outputs.
 
+For a compact run with a tight memory allocation, set `TREE_SYNTENY_BOUNDARY_BACKEND=sqlite`. This uses a temporary SQLite database for the boundary index, pending coordinates and visited coordinates. It needs SQLite R-tree support and increases scratch traffic. Coordinates are checked as integers after each index lookup. Both backends apply the same boundary rules.
+
+Set `TREE_SYNTENY_MEMORY_LOG=1` and `TREE_SYNTENY_SUPPORT_PROFILE=1` to record cumulative timings for decoding saved mappings, clipping exact support and inserting the resulting rows. The timings include the edge order and row counts.
+
 For a full integrity audit that also covers archived reports and provenance, pass the completed checkpoint directories to `audit-checkpoints`.
 
 ```bash

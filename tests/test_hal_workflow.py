@@ -71,7 +71,9 @@ def test_compact_workflow_loads_only_required_checkpoint_tables(tmp_path, monkey
         workflow._load_node(tmp_path, "A", identity, terminal_runs=True)
 
 
-def test_compact_output_preserves_finalized_blocks_and_reuses_exact_edges(tmp_path, monkeypatch):
+@pytest.mark.parametrize("boundary_backend", ["memory", "sqlite"])
+def test_compact_output_preserves_finalized_blocks_and_reuses_exact_edges(tmp_path, monkeypatch, boundary_backend):
+    monkeypatch.setenv("TREE_SYNTENY_BOUNDARY_BACKEND", boundary_backend)
     hal = tmp_path / "test.hal"
     hal.write_text("saved mappings fixture")
     monkeypatch.setattr(workflow, "_tools", lambda names: {name: str(hal) for name in names})

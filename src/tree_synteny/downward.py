@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from array import array
 from bisect import bisect_right
 from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from heapq import heappop, heappush
 from itertools import pairwise
 from pathlib import Path
@@ -505,19 +507,24 @@ def _boundary_indexes(packages, edges):
             links.append(_BoundaryLinks())
         return index
 
-    for runs in edges.values():
-        for run in runs:
-            if not accepted_mapping(run):
-                continue
-            child = sequence_id((run.child_node, run.child_chrom))
-            parent = sequence_id((run.parent_node, run.parent_chrom))
-            direction = 1 if run.strand == "+" else -1
-            links[child].append(run.child_start, run.child_end, run.parent_start, direction * (parent + 1))
-            links[parent].append(run.parent_start, run.parent_end, run.child_start, direction * (child + 1))
+    for source, lo, hi, target, start, strand in _accepted_boundary_mappings(edges):
+        source_id, target_id = sequence_id(source), sequence_id(target)
+        links[source_id].append(lo, hi, start, strand * (target_id + 1))
     for index in links:
         index.build()
     _memory_log("indexed accepted boundary mappings", started=started)
     return block_idx, (dict(zip(sequence_keys, links, strict=True)), sequence_keys)
+
+
+def _accepted_boundary_mappings(edges):
+    for runs in edges.values():
+        for run in runs:
+            if not accepted_mapping(run):
+                continue
+            child, parent = (run.child_node, run.child_chrom), (run.parent_node, run.parent_chrom)
+            strand = 1 if run.strand == "+" else -1
+            yield child, run.child_start, run.child_end, parent, run.parent_start, strand
+            yield parent, run.parent_start, run.parent_end, child, run.child_start, strand
 
 
 def _boundary_images(link_idx, key, point):
@@ -809,7 +816,13 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
         seeds = {node: local.eligibility_cuts(packages[node].blocks) for node, local in evidence.items()}
         _memory_log("starting boundary closure")
         cut_origins = structural = None
-        if compact_output:
+        if compact_output and os.environ.get("TREE_SYNTENY_BOUNDARY_BACKEND") == "sqlite":
+            from .boundary_store import close_disk_boundaries
+
+            cuts, structural = close_disk_boundaries(
+                packages, _accepted_boundary_mappings(edges), partial(_boundary_seeds, packages, seeds), scratch,
+            )
+        elif compact_output:
             cuts, structural = _close_compact_boundary_partitions(packages, edges, seeds)
         else:
             cuts, cut_origins = close_boundary_partitions(packages, edges, with_origins=True, eligibility_cuts=seeds)
@@ -874,6 +887,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             packages, refinements, edges, node_order, minimum, scratch=scratch, inputs=inputs,
             coarse_refinements=coarse_refinements, compact_evidence=compact_evidence,
         ))
+        del coarse_refinements, refinements, packages
         _memory_log("built block families", started=family_started)
         writers["statistics.json"] = lambda p: _write_json(p, node_rows)
         writers["statistics.tsv"] = lambda p: write_node_statistics(p, node_rows)

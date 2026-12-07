@@ -20,7 +20,7 @@ from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 from .ancestry import AncestryReader, clip_leaf, finalized_checkpoint, project_leaf_link
-from .block_inputs import PairedComponent, stable_id
+from .block_inputs import stable_id
 from .checkpoints import checkpoint_table, open_table, read_checkpoint_manifest
 from .exact_evidence import SUPPORT_DATABASE, has_index, open_index, save_index
 from .extract import _IntervalIndex
@@ -29,7 +29,13 @@ from .local_evidence import family_eligible
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
 from .projection import RefinedPieces, union_intervals
 from .reconcile import ReconciledOccurrence
-from .utils import WrittenDigest, accepted_mapping, hashed_text_writer, log_memory_phase
+from .utils import (
+    WrittenDigest,
+    accepted_mapping,
+    hashed_text_writer,
+    log_memory_phase,
+    project_interval,
+)
 
 _EDGE_FIELDS = tuple(EdgeMappingRun.__dataclass_fields__)
 _edge_values = attrgetter(*_EDGE_FIELDS)
@@ -288,35 +294,52 @@ def _family_values(prefix, members, blocks, depths, root, min_length):
             "yes" if lo_hi >= min_length else "no", depth)
 
 
+def _parent_support_indexes(blocks):
+    by_chrom = defaultdict(list)
+    for block in blocks:
+        by_chrom[block.chrom].append(block)
+    return {chrom: _IntervalIndex(by_chrom.pop(chrom)) for chrom in tuple(by_chrom)}
+
+
 def _exact_support(refinements, edge_runs, piece_ids, block_aware, profile=None):
-    """Yield clipped rows as coordinates, integer piece IDs and input offsets."""
-    started = perf_counter()
-    by_parent_chrom = defaultdict(list)
-    children = {node: RefinedPieces(*partition) for node, partition in refinements.items()}
-    for node, (blocks, _) in refinements.items():
-        for block in blocks:
-            by_parent_chrom[node, block.chrom].append(block)
-    indices = {key: _IntervalIndex(by_parent_chrom.pop(key)) for key in tuple(by_parent_chrom)}
-    if profile is not None:
-        profile["index"] = perf_counter() - started
+    """Yield exact coordinates using only the currently active node indexes."""
+    parent_node = child_node = None
+    parent_indexes = {}
     for edge_id, runs in enumerate(edge_runs):
         for run_id, run in enumerate(runs):
             if not accepted_mapping(run):
                 continue
-            index = indices.get((run.parent_node, run.parent_chrom))
+            if run.parent_node != parent_node:
+                started = perf_counter()
+                parent_node = run.parent_node
+                parent_indexes.clear()
+                parent_indexes = _parent_support_indexes(refinements.get(parent_node, ((), ()))[0])
+                if profile is not None:
+                    profile["index"] += perf_counter() - started
+            index = parent_indexes.get(run.parent_chrom)
             if index is None:
                 continue
-            geometry = PairedComponent(run.child_chrom, run.child_start, run.child_end, run.parent_chrom,
-                                       run.parent_start, run.parent_end, run.strand)
-            for child in children[run.child_node].overlaps(
+            if not run.child_chrom or not run.parent_chrom:
+                raise ValueError("expected nonempty exact mapping sequence names")
+            if run.child_node != child_node:
+                started = perf_counter()
+                child_node = run.child_node
+                child_index = None
+                child_index = RefinedPieces(*refinements[child_node])
+                if profile is not None:
+                    profile["index"] += perf_counter() - started
+            for child in child_index.overlaps(
                 run.child_block_id, run.child_chrom, run.child_start, run.child_end,
             ):
-                clipped = geometry.clip("child", child.start, child.end)
-                parents = index.query(clipped.parent_start, clipped.parent_end)
+                q0, q1 = max(run.child_start, child.start), min(run.child_end, child.end)
+                p0, p1 = project_interval(q0, q1, run.child_start, run.child_end, run.parent_start, run.strand)
+                parents = index.query(p0, p1)
                 if len(parents) > 1:
                     raise ValueError("accepted edge crosses a finalized boundary without a matching cut")
                 for parent in parents:
-                    exact = clipped.clip("parent", parent.start, parent.end)
+                    lo, hi = max(p0, parent.start), min(p1, parent.end)
+                    if (lo, hi) != (p0, p1):
+                        q0, q1 = project_interval(lo, hi, p0, p1, q0, run.strand)
                     family_link = parent.classification not in {
                         "duplication_conflict", "orientation_conflict", "order_conflict",
                     }
@@ -326,8 +349,8 @@ def _exact_support(refinements, edge_runs, piece_ids, block_aware, profile=None)
                         family_link = family_eligible(parent) and family_eligible(child)
                     yield (
                         edge_id, run_id, piece_ids[parent.node, parent.block_id],
-                        piece_ids[child.node, child.block_id], exact.parent_start, exact.parent_end,
-                        exact.child_start, exact.child_end, family_link, run.strand == "-",
+                        piece_ids[child.node, child.block_id], lo, hi,
+                        q0, q1, family_link, run.strand == "-",
                     )
 
 
@@ -338,7 +361,7 @@ def _batches(rows, size):
 
 
 def _spool_exact_support(connection, refinements, edge_runs, piece_ids, block_aware):
-    profile = {} if os.environ.get("TREE_SYNTENY_SUPPORT_PROFILE") else None
+    profile = {"index": 0.0} if os.environ.get("TREE_SYNTENY_SUPPORT_PROFILE") else None
     decode = insert = 0.0
     input_rows = 0
     if profile is not None:

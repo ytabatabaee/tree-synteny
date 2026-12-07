@@ -11,13 +11,17 @@ from types import SimpleNamespace
 import pytest
 from test_tree_runner import write_pilot_inputs
 
+from tree_synteny.boundary_store import close_disk_boundaries
 from tree_synteny.checkpoints import CheckpointTable
 from tree_synteny.cli import main
 from tree_synteny.downward import (
+    _accepted_boundary_mappings,
     _boundary_images,
     _boundary_indexes,
+    _boundary_seeds,
     _breakpoint_statistics,
     _clip_runs,
+    _close_compact_boundary_partitions,
     _edge_sources,
     _project,
     _project_events,
@@ -164,6 +168,52 @@ def test_packed_boundary_links_match_inclusive_coordinates_in_both_directions():
                     offset = point - row.parent_start if row.strand == "+" else row.parent_end - point
                     expected.append((("child", row.child_chrom), row.child_start + offset))
             assert sorted(_boundary_images(links, key, point)) == sorted(expected)
+
+
+def test_disk_boundary_closure_preserves_exact_cross_chromosome_cuts(tmp_path):
+    # R-tree boxes are only candidate filters, including at large coordinates.
+    base = 2**35
+    packages = {
+        "parent": SimpleNamespace(blocks=(
+            block("p1", "parent", "p", base, base + 100),
+            block("p2", "parent", "other", base + 200, base + 250),
+        )),
+        "child": SimpleNamespace(blocks=(
+            block("q1", "child", "q", base, base + 100),
+            block("q2", "child", "q2", base + 200, base + 250),
+        )),
+        "sibling": SimpleNamespace(blocks=(
+            block("s1", "sibling", "s", base, base + 40),
+            block("s2", "sibling", "s", base + 40, base + 100),
+        )),
+    }
+    edges = {
+        ("parent", "child"): [
+            run(child_start=base, child_end=base + 100, parent_start=base,
+                parent_end=base + 100, strand="-"),
+            run(child_chrom="q2", child_start=base + 200, child_end=base + 250,
+                parent_chrom="other", parent_start=base + 200, parent_end=base + 250),
+            run(child_chrom="q2", child_start=base + 200, child_end=base + 250,
+                parent_start=base + 30, parent_end=base + 80, status="ambiguous"),
+        ],
+        ("parent", "sibling"): [
+            run(child_node="sibling", child_chrom="s", child_start=base, child_end=base + 100,
+                parent_start=base, parent_end=base + 100),
+        ],
+    }
+    eligibility = {"child": [("q1", "q", base + 17), ("q2", "q2", base + 213)]}
+
+    def seeds(structural):
+        return _boundary_seeds(packages, eligibility, structural=structural)
+
+    expected = _close_compact_boundary_partitions(packages, edges, eligibility)
+    actual = close_disk_boundaries(packages, _accepted_boundary_mappings(edges), seeds, tmp_path)
+    for memory, disk in zip(expected, actual, strict=True):
+        assert memory == {node: disk[node] for node in packages}
+    combined, structural = actual
+    assert structural["child"]["q1"] == {base + 60}
+    assert combined["parent"]["p1"] == {base + 40, base + 83}
+    assert combined["parent"]["p2"] == {base + 213}
 
 
 @pytest.mark.parametrize("strand,expected", [("+", 30), ("-", 70)])
