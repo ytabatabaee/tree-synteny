@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Iterable
+from contextlib import ExitStack
 from itertools import pairwise
 from pathlib import Path
 from sys import intern
@@ -31,6 +32,7 @@ from .reconcile import (
     ProvenanceRecord,
     ReconciledOccurrence,
 )
+from .utils import WrittenDigest, hashed_text_writer
 
 RUN_FIELDS = (
     "anchor_id",
@@ -493,11 +495,16 @@ def validate_parent_runs(
     return errors, sorted(set(warnings))
 
 
-def _write_dataclasses(path: str | Path, records: Iterable[object], fields: list[str]) -> None:
-    with Path(path).open("w", newline="", encoding="utf-8") as handle:
+def _write_dataclasses(path: str | Path, records: Iterable[object], fields: list[str], *, checksum=False):
+    with ExitStack() as stack:
+        if checksum:
+            handle, digest = stack.enter_context(hashed_text_writer(path))
+        else:
+            handle = stack.enter_context(Path(path).open("w", newline="", encoding="utf-8"))
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(fields)
         writer.writerows(tuple(getattr(record, field) for field in fields) for record in records)
+    return WrittenDigest(digest.hexdigest()) if checksum else None
 
 
 def write_blocks(path: str | Path, blocks: Iterable[AncestralBlock]) -> None:
@@ -588,20 +595,20 @@ def read_projection_issues(path: Path | CheckpointTable) -> list[ProjectionIssue
         ]
 
 
-def write_node_blocks(path: str | Path, records: Iterable[NodeBlock]) -> None:
-    _write_dataclasses(path, records, list(NODE_BLOCK_FIELDS))
+def write_node_blocks(path: str | Path, records: Iterable[NodeBlock], *, checksum=False):
+    return _write_dataclasses(path, records, list(NODE_BLOCK_FIELDS), checksum=checksum)
 
 
-def write_node_occurrences(path: str | Path, records: Iterable[NodeBlockOccurrence]) -> None:
-    _write_dataclasses(path, records, list(NODE_OCCURRENCE_FIELDS))
+def write_node_occurrences(path: str | Path, records: Iterable[NodeBlockOccurrence], *, checksum=False):
+    return _write_dataclasses(path, records, list(NODE_OCCURRENCE_FIELDS), checksum=checksum)
 
 
-def write_leaf_occurrences(path: str | Path, records: Iterable[LeafOccurrence]) -> None:
-    _write_dataclasses(path, records, list(LEAF_OCCURRENCE_FIELDS))
+def write_leaf_occurrences(path: str | Path, records: Iterable[LeafOccurrence], *, checksum=False):
+    return _write_dataclasses(path, records, list(LEAF_OCCURRENCE_FIELDS), checksum=checksum)
 
 
-def write_edge_mapping_runs(path: str | Path, records: Iterable[EdgeMappingRun]) -> None:
-    _write_dataclasses(path, records, list(EDGE_MAPPING_FIELDS))
+def write_edge_mapping_runs(path: str | Path, records: Iterable[EdgeMappingRun], *, checksum=False):
+    return _write_dataclasses(path, records, list(EDGE_MAPPING_FIELDS), checksum=checksum)
 
 
 def write_parent_runs(path: str | Path, records: Iterable[ParentMappedRun]) -> None:

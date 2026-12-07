@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from .exact_evidence import SUPPORT_DATABASE, coarse_projections, has_index, open_index
 from .projection import union_intervals
 from .runner import CHECKPOINT_SCHEMA_VERSION, _can_reuse, _write_checkpoint_files
-from .utils import project_interval, sha256_file
+from .utils import WrittenDigest, hashed_text_writer, project_interval, sha256_file
 
 _FIELDS = (
     "anchor_id", "coarse_family_id", "anchor_node", "anchor_chrom", "anchor_start", "anchor_end",
@@ -27,10 +27,11 @@ def _rows(path):
 
 
 def _table(path, fields, records):
-    with path.open("w", newline="", encoding="utf-8") as stream:
+    with hashed_text_writer(path) as (stream, digest):
         writer = csv.DictWriter(stream, fields, delimiter="\t", lineterminator="\n")
         writer.writeheader()
         writer.writerows(records)
+    return WrittenDigest(digest.hexdigest())
 
 
 def _partition_edges(source, directory, edge_ids):

@@ -66,7 +66,7 @@ from .reconcile import (
     reconcile_node,
 )
 from .tree import TraversalPlan, build_traversal_plan
-from .utils import effective_status, log_memory_phase, sha256_file
+from .utils import WrittenDigest, effective_status, log_memory_phase, sha256_file
 
 CHECKPOINT_SCHEMA_VERSION = "0.14.0"
 
@@ -950,9 +950,9 @@ def _write_checkpoint_files(path: Path, writers: dict[str, object], manifest: di
     if backup.exists():
         shutil.rmtree(backup)
     tmp.mkdir(parents=True)
-    for filename, writer in writers.items():
-        writer(tmp / filename)
-    checksums = {filename: sha256_file(tmp / filename) for filename in sorted(writers)}
+    written = {filename: writer(tmp / filename) for filename, writer in writers.items()}
+    checksums = {filename: result if isinstance(result, WrittenDigest) else sha256_file(tmp / filename)
+                 for filename, result in sorted(written.items())}
     manifest = dict(manifest)
     manifest["output_checksums"] = checksums
     _write_json_atomic(tmp / "manifest.json", manifest)

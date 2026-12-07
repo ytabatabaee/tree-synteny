@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import shutil
 import sqlite3
+from array import array
 from bisect import bisect_right
 from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import asdict, replace
-from itertools import groupby, islice
+from io import StringIO
+from itertools import chain, groupby, islice
 from operator import attrgetter, itemgetter
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -26,7 +29,7 @@ from .local_evidence import family_eligible
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
 from .projection import RefinedPieces, union_intervals
 from .reconcile import ReconciledOccurrence
-from .utils import accepted_mapping, log_memory_phase
+from .utils import WrittenDigest, accepted_mapping, hashed_text_writer, log_memory_phase
 
 _EDGE_FIELDS = tuple(EdgeMappingRun.__dataclass_fields__)
 _edge_values = attrgetter(*_EDGE_FIELDS)
@@ -35,10 +38,42 @@ _COARSE_FIELDS = ("parent_coarse_block_id", "child_coarse_block_id", "coarse_fam
 
 
 def _table(path, fields, rows):
-    with Path(path).open("w", newline="", encoding="utf-8") as stream:
+    with hashed_text_writer(path) as (stream, digest):
         writer = csv.DictWriter(stream, fieldnames=fields, delimiter="\t", lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
+    return WrittenDigest(digest.hexdigest())
+
+
+def _stage_rows(connection, table, records):
+    """Store already formatted rows; only the family ID needs an external sort."""
+    buffer = StringIO(newline="")
+    writer = csv.writer(buffer, delimiter="\t", lineterminator="\n")
+
+    def formatted():
+        for family_id, row in records:
+            buffer.seek(0)
+            buffer.truncate(0)
+            writer.writerow(row)
+            yield family_id, buffer.getvalue()
+
+    connection.executemany(f"INSERT INTO {table} VALUES (?, ?)", formatted())
+
+
+def _write_staged(path, database, table, fields):
+    with closing(sqlite3.connect(database)) as connection, hashed_text_writer(path) as (stream, digest):
+        csv.writer(stream, delimiter="\t", lineterminator="\n").writerow(fields)
+        connection.execute("PRAGMA temp_store = FILE")
+        stream.writelines(row for (row,) in connection.execute(
+            f"SELECT raw FROM {table} ORDER BY family, rowid",
+        ))
+    return WrittenDigest(digest.hexdigest())
+
+
+def _staged_writer(path, staged):
+    source, digest = staged
+    source.replace(path)
+    return digest
 
 
 def _rows(path):
@@ -67,26 +102,39 @@ def _children_share_support(candidates):
     return representatives.keys(), all(find(child) == root for child in representatives)
 
 
-def _components(items, links):
-    representatives = {item: item for item in items}
+def _components(keys, links):
+    """Yield canonical components with dense numeric membership state."""
+    size = len(keys)
+    representatives = array("q", range(size))
 
-    def find(item):
-        while representatives[item] != item:
-            representatives[item] = representatives[representatives[item]]
-            item = representatives[item]
+    def find(item, parents):
+        while parents[item] != item:
+            parents[item] = parents[parents[item]]
+            item = parents[item]
         return item
 
     for a, b in links:
-        x, y = find(a), find(b)
+        x, y = find(a, representatives), find(b, representatives)
         if x != y:
             representatives[max(x, y)] = min(x, y)
-    groups = defaultdict(list)
-    for key in sorted(items):
-        groups[find(key)].append(key)
-    return groups.values()
+    heads = array("q", [-1]) * size
+    following = heads[:]
+    for item in sorted(range(size), key=keys.__getitem__, reverse=True):
+        root = find(item, representatives)
+        following[item] = heads[root]
+        heads[root] = item
+    del representatives
+    for item in heads:
+        if item < 0:
+            continue
+        component = []
+        while item >= 0:
+            component.append(item)
+            item = following[item]
+        yield component
 
 
-def _fine_links(connection, piece_keys, disconnected, block_aware):
+def _fine_links(connection, disconnected, block_aware):
     rows = connection.execute(
         "SELECT parent, p0, p1, child FROM support WHERE eligible ORDER BY parent, p0, p1, child",
     )
@@ -99,7 +147,7 @@ def _fine_links(connection, piece_keys, disconnected, block_aware):
         else:
             children = {child for _, _, _, child in group}
         for child in children:
-            yield piece_keys[parent], piece_keys[child]
+            yield parent, child
 
 
 def _eligible_coarse_intervals(connection, coarse_by_piece, disconnected):
@@ -151,7 +199,7 @@ def _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnecte
 
 
 def _coarse_tables(refinements, pieces, origins, piece_keys, connection, disconnected,
-                   depths, root, min_length):
+                   depths, root, min_length, spool, staging):
     """Lift only unopposed, connected exact family links to structural blocks."""
     blocks, original_ids = {}, {}
     by_origin = defaultdict(list)
@@ -162,8 +210,11 @@ def _coarse_tables(refinements, pieces, origins, piece_keys, connection, disconn
             original_ids[key] = origin["original_block_id"]
             by_origin[node, original_ids[key]].append(block)
     starts = {key: [block.start for block in track] for key, track in by_origin.items()}
-    coarse_of = {}
-    for key, piece in pieces.items():
+    coarse_keys = tuple(blocks)
+    coarse_ids = {block: i for i, block in enumerate(coarse_keys)}
+    coarse_by_piece = array("Q")
+    for key in piece_keys:
+        piece = pieces[key]
         origin = key[0], origins[key]["original_block_id"]
         index = bisect_right(starts[origin], piece.start) - 1
         if index < 0:
@@ -171,72 +222,83 @@ def _coarse_tables(refinements, pieces, origins, piece_keys, connection, disconn
         block = by_origin[origin][index]
         if block.chrom != piece.chrom or piece.end > block.end:
             raise ValueError(f"fine piece crosses its coarse partition: {piece.block_id}")
-        coarse_of[key] = key[0], block.block_id
-
-    coarse_keys = tuple(blocks)
-    coarse_ids = {block: i for i, block in enumerate(coarse_keys)}
-    coarse_by_piece = tuple(coarse_ids[coarse_of[key]] for key in piece_keys)
-    del starts, by_origin, coarse_ids
+        coarse_by_piece.append(coarse_ids[key[0], block.block_id])
+    del starts, by_origin
     accepted = _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected)
-    accepted_links = ((coarse_keys[a], coarse_keys[b]) for a, b in accepted)
+    family_ids = [""] * len(coarse_keys)
+    anchors = bytearray(len(coarse_keys))
 
-    block_metadata, families = {}, []
-    for component in _components(blocks, accepted_links):
-        family_id = stable_id("coarse-family-", [
-            (node, block_id, blocks[node, block_id].chrom, blocks[node, block_id].start,
-             blocks[node, block_id].end) for node, block_id in component
-        ])
-        depth = min(depths[node] for node, _ in component)
-        anchors = {key for key in component if depths[key[0]] == depth}
-        anchor_span = max(blocks[key].end - blocks[key].start for key in anchors)
-        families.append({
-            "coarse_family_id": family_id,
-            "scope": "root" if any(node == root for node, _ in anchors) else "clade",
-            "anchor_nodes": ",".join(sorted({node for node, _ in anchors})),
-            "coarse_blocks": len(component), "anchor_span_bp": anchor_span,
-            "passes_minimum_size": "yes" if anchor_span >= min_length else "no",
-        })
-        for key in component:
-            block_metadata[key] = {"coarse_family_id": family_id, "anchor": "yes" if key in anchors else "no"}
+    def family_rows():
+        for component in _components(coarse_keys, accepted):
+            members = [coarse_keys[index] for index in component]
+            family = _family_values("coarse-family-", members, blocks, depths, root, min_length)
+            family_id, _, _, _, _, _, depth = family
+            for index in component:
+                family_ids[index] = family_id
+                anchors[index] = depths[coarse_keys[index][0]] == depth
+            yield family_id, family[:-1]
 
-    intervals = defaultdict(list)
-    for key, piece in pieces.items():
-        if not family_eligible(piece):
-            intervals[coarse_of[key], piece.classification, piece.mapping_status].append((piece.start, piece.end))
-    masks = []
-    for (key, classification, status), spans in sorted(intervals.items()):
-        masks.extend({
-            "coarse_family_id": block_metadata[key]["coarse_family_id"],
-            "node": key[0], "coarse_block_id": key[1], "chrom": blocks[key].chrom,
-            "start": start, "end": end, "classification": classification, "mapping_status": status,
-        } for start, end in union_intervals(spans))
-    coarse_rows = [{
-        **block_metadata[key], "node": key[0], "coarse_block_id": key[1],
-        "original_block_id": original_ids[key],
-        "chrom": block.chrom, "start": block.start, "end": block.end,
-        "classification": block.classification, "mapping_status": block.mapping_status,
-    } for key, block in sorted(blocks.items())]
+    _stage_rows(staging, "coarse_families", family_rows())
     family_fields = ("coarse_family_id", "scope", "anchor_nodes", "coarse_blocks", "anchor_span_bp", "passes_minimum_size")
     mask_fields = ("coarse_family_id", "node", "coarse_block_id", "chrom", "start", "end",
                    "classification", "mapping_status")
     block_fields = mask_fields + ("anchor", "original_block_id")
+    intervals = defaultdict(list)
+    for index, key in enumerate(piece_keys):
+        piece = pieces[key]
+        if not family_eligible(piece):
+            coarse = coarse_keys[coarse_by_piece[index]]
+            intervals[coarse, piece.classification, piece.mapping_status].append((piece.start, piece.end))
+
+    def masks():
+        for (key, classification, status), spans in sorted(intervals.items()):
+            for start, end in union_intervals(spans):
+                yield dict(zip(mask_fields, (family_ids[coarse_ids[key]], *key, blocks[key].chrom,
+                                             start, end, classification, status), strict=True))
+
+    def block_rows():
+        for key in sorted(blocks):
+            block, index = blocks[key], coarse_ids[key]
+            yield dict(zip(block_fields, (family_ids[index], *key, block.chrom, block.start, block.end,
+                                           block.classification, block.mapping_status,
+                                           "yes" if anchors[index] else "no", original_ids[key]), strict=True))
+
+    staging_files = {}
+    for name, fields, rows in (("coarse_blocks", block_fields, block_rows()),
+                               ("uncertainty_masks", mask_fields, masks())):
+        path = spool.parent / (name + ".tsv")
+        staging_files[name + ".tsv"] = path, _table(path, fields, rows)
     writers = {
-        "coarse_families.tsv": lambda p: _table(p, family_fields, sorted(families, key=lambda row: row["coarse_family_id"])),
-        "coarse_blocks.tsv": lambda p: _table(p, block_fields, coarse_rows),
-        "uncertainty_masks.tsv": lambda p: _table(p, mask_fields, masks),
+        "coarse_families.tsv": lambda p: _write_staged(p, spool, "coarse_families", family_fields),
+        **{name: (lambda p, staged=staged: _staged_writer(p, staged))
+           for name, staged in staging_files.items()},
     }
-    metadata = {piece: (key[1], block_metadata[key]["coarse_family_id"]) for piece, key in coarse_of.items()}
-    return metadata, writers, (coarse_keys, coarse_by_piece, accepted)
+    return family_ids, writers, (coarse_keys, coarse_by_piece, accepted)
 
 
-def _exact_support(refinements, edge_runs, piece_ids, block_aware):
+def _family_values(prefix, members, blocks, depths, root, min_length):
+    family_id = stable_id(prefix, [
+        (*key, blocks[key].chrom, blocks[key].start, blocks[key].end) for key in members
+    ])
+    depth = min(depths[node] for node, _ in members)
+    anchors = [key for key in members if depths[key[0]] == depth]
+    lo_hi = max(blocks[key].end - blocks[key].start for key in anchors)
+    nodes = sorted({node for node, _ in anchors})
+    return (family_id, "root" if root in nodes else "clade", ",".join(nodes), len(members), lo_hi,
+            "yes" if lo_hi >= min_length else "no", depth)
+
+
+def _exact_support(refinements, edge_runs, piece_ids, block_aware, profile=None):
     """Yield clipped rows as coordinates, integer piece IDs and input offsets."""
+    started = perf_counter()
     by_parent_chrom = defaultdict(list)
     children = {node: RefinedPieces(*partition) for node, partition in refinements.items()}
     for node, (blocks, _) in refinements.items():
         for block in blocks:
             by_parent_chrom[node, block.chrom].append(block)
     indices = {key: _IntervalIndex(by_parent_chrom.pop(key)) for key in tuple(by_parent_chrom)}
+    if profile is not None:
+        profile["index"] = perf_counter() - started
     for edge_id, runs in enumerate(edge_runs):
         for run_id, run in enumerate(runs):
             if not accepted_mapping(run):
@@ -267,6 +329,50 @@ def _exact_support(refinements, edge_runs, piece_ids, block_aware):
                         piece_ids[child.node, child.block_id], exact.parent_start, exact.parent_end,
                         exact.child_start, exact.child_end, family_link, run.strand == "-",
                     )
+
+
+def _batches(rows, size):
+    iterator = iter(rows)
+    while batch := list(islice(iterator, size)):
+        yield batch
+
+
+def _spool_exact_support(connection, refinements, edge_runs, piece_ids, block_aware):
+    profile = {} if os.environ.get("TREE_SYNTENY_SUPPORT_PROFILE") else None
+    decode = insert = 0.0
+    input_rows = 0
+    if profile is not None:
+        def decoded(runs):
+            nonlocal decode, input_rows
+            iterator = iter(runs)
+            while True:
+                before = perf_counter()
+                batch = list(islice(iterator, 8192))
+                decode += perf_counter() - before
+                if not batch:
+                    break
+                input_rows += len(batch)
+                yield from batch
+
+        edge_runs = tuple(decoded(runs) for runs in edge_runs)
+
+    started = perf_counter()
+    row_ranges = {}
+    output = _exact_support(refinements, edge_runs, piece_ids, block_aware, profile)
+    for edge, rows in groupby(output, itemgetter(0)):
+        first = connection.total_changes + 1
+        for batch in _batches(rows, 16384):
+            before = perf_counter()
+            connection.executemany("INSERT INTO support VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch)
+            insert += perf_counter() - before
+        row_ranges[edge] = first, connection.total_changes
+        if profile is not None:
+            index = profile["index"]
+            clip = perf_counter() - started - decode - insert - index
+            log_memory_phase("finalization", f"exact-support profile through edge {edge}: "
+                             f"{input_rows:,} decoded, {connection.total_changes:,} clipped rows; "
+                             f"index {index:.2f}s, decode {decode:.2f}s, clip {clip:.2f}s, insert {insert:.2f}s")
+    return row_ranges
 
 
 def _rows_with_provenance(records, edge_runs, *, verify_source=False):
@@ -363,7 +469,7 @@ def _unmapped_tables(tables):
 
 def family_writers(packages, refinements, edges, node_order, min_length, *, scratch, inputs,
                    coarse_refinements=None, compact_evidence=False):
-    """Build families using disk-backed exact support and compact in-memory graph state."""
+    """Build families with disk-backed support and output rows."""
     block_aware = coarse_refinements is not None
     pieces, origins = {}, {}
     rank = {node: i for i, node in enumerate(node_order)}
@@ -379,41 +485,51 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, scra
     edge_keys = sorted(edges)
     edge_runs = tuple(edges[key] for key in edge_keys)
     database = scratch / "family-support.sqlite"
+    spool = scratch / "family-tables.sqlite"
     disconnected = set()
-    family_rows, piece_rows = [], []
     root = node_order[0]
-    coarse_ids, coarse_writers = {}, {}
+    coarse_writers = {}
     coarse_links = None
     support_fields = _SUPPORT_FIELDS
-    # The spool is temporary and remains private until all output tables can
-    # be published together. Full provenance stays in the input edge records.
-    with closing(sqlite3.connect(database)) as connection:
+    family_fields = ("family_id", "scope", "anchor_nodes", "pieces", "anchor_span_bp", "passes_minimum_size")
+    piece_fields = ("family_id", "node", "piece_id", "chrom", "start", "end", "mapping_status",
+                    "classification", "original_block_id", "anchor")
+    if block_aware:
+        piece_fields += ("family_eligible", "coarse_family_id", "coarse_block_id")
+    with closing(sqlite3.connect(database)) as connection, closing(sqlite3.connect(spool)) as staging:
         connection.executescript(
             "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; "
             "PRAGMA cache_size = -65536; PRAGMA temp_store = FILE; "
             "CREATE TABLE support (edge INTEGER, run INTEGER, parent INTEGER, child INTEGER, "
             "p0 INTEGER, p1 INTEGER, q0 INTEGER, q1 INTEGER, eligible INTEGER, reverse INTEGER);",
         )
+        staging.executescript(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; "
+            "PRAGMA cache_size = -65536; PRAGMA temp_store = FILE; "
+            "CREATE TABLE families (family TEXT, raw TEXT); "
+            "CREATE TABLE pieces (family TEXT, raw TEXT); "
+            "CREATE TABLE coarse_families (family TEXT, raw TEXT);",
+        )
         started = perf_counter()
         log_memory_phase("finalization", "spooling exact family support")
-        row_ranges = {}
-        for edge, rows in groupby(_exact_support(refinements, edge_runs, piece_ids, block_aware), itemgetter(0)):
-            first = connection.total_changes + 1
-            connection.executemany("INSERT INTO support VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
-            row_ranges[edge] = first, connection.total_changes
+        row_ranges = _spool_exact_support(connection, refinements, edge_runs, piece_ids, block_aware)
         del piece_ids
         log_memory_phase("finalization", f"spooled {connection.total_changes:,} exact support rows", started=started)
         started = perf_counter()
         connection.execute("CREATE INDEX eligible_by_parent ON support (parent, p0, p1, child) WHERE eligible")
         log_memory_phase("finalization", "indexed family support", started=started)
         started = perf_counter()
-        components = _components(pieces, _fine_links(connection, piece_keys, disconnected, block_aware))
+        # Fine connectivity identifies disconnected evidence used by coarse linking.
+        components = _components(piece_keys, _fine_links(connection, disconnected, block_aware))
+        first = next(components, None)
         log_memory_phase("finalization", "resolved fine family connectivity", started=started)
         if block_aware:
             started = perf_counter()
-            coarse_ids, coarse_writers, coarse_links = _coarse_tables(
-                coarse_refinements, pieces, origins, piece_keys, connection, disconnected, depths, root, min_length,
+            coarse_families, coarse_writers, coarse_links = _coarse_tables(
+                coarse_refinements, pieces, origins, piece_keys, connection, disconnected, depths, root,
+                min_length, spool, staging,
             )
+            coarse_keys, coarse_by_piece, _ = coarse_links
             support_fields += _COARSE_FIELDS
             log_memory_phase("finalization", "resolved coarse family connectivity", started=started)
         if compact_evidence:
@@ -421,50 +537,45 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, scra
             save_index(connection, edge_keys, row_ranges, piece_keys, disconnected, coarse_links)
             log_memory_phase("finalization", "indexed compact exact support", started=started)
         connection.commit()
-    started = perf_counter()
-    for component in components:
-        family_id = stable_id("family-", [
-            (node, piece_id, pieces[node, piece_id].chrom, pieces[node, piece_id].start,
-             pieces[node, piece_id].end) for node, piece_id in component
-        ])
-        min_depth = min(depths[node] for node, _ in component)
-        anchors = [key for key in component if depths[key[0]] == min_depth]
-        anchor_length = max(pieces[key].end - pieces[key].start for key in anchors)
-        family_rows.append({
-            "family_id": family_id, "scope": "root" if any(node == root for node, _ in anchors) else "clade",
-            "anchor_nodes": ",".join(sorted({node for node, _ in anchors})),
-            "pieces": len(component), "anchor_span_bp": anchor_length,
-            "passes_minimum_size": "yes" if anchor_length >= min_length else "no",
-        })
-        for node, piece_id in component:
-            block = pieces[node, piece_id]
-            row = {
-                "family_id": family_id, "node": node, "piece_id": piece_id,
-                "chrom": block.chrom, "start": block.start, "end": block.end,
-                "mapping_status": block.mapping_status, "classification": block.classification,
-                "original_block_id": origins[node, piece_id]["original_block_id"],
-                "anchor": "yes" if (node, piece_id) in anchors else "no",
-            }
-            if block_aware:
-                coarse_block_id, coarse_family_id = coarse_ids[node, piece_id]
-                row.update(
-                    family_eligible="yes" if family_eligible(block) else "no",
-                    coarse_block_id=coarse_block_id, coarse_family_id=coarse_family_id,
-                )
-            piece_rows.append(row)
-    family_rows.sort(key=lambda row: row["family_id"])
-    piece_rows.sort(key=lambda row: (row["family_id"], rank[row["node"]], row["chrom"], row["start"], row["piece_id"]))
-    family_fields = ("family_id", "scope", "anchor_nodes", "pieces", "anchor_span_bp", "passes_minimum_size")
-    piece_fields = ("family_id", "node", "piece_id", "chrom", "start", "end", "mapping_status",
-                    "classification", "original_block_id", "anchor")
-    if block_aware:
-        piece_fields += ("family_eligible", "coarse_family_id", "coarse_block_id")
-    log_memory_phase("finalization", "assembled family and piece tables", started=started)
+
+        started = perf_counter()
+        family_buffer = []
+        pending = () if first is None else (first,)
+
+        def piece_rows():
+            for component in chain(pending, components):
+                members = [piece_keys[index] for index in component]
+                family = _family_values("family-", members, pieces, depths, root, min_length)
+                family_id, _, _, _, _, _, depth = family
+                family_buffer.append((family_id, family[:-1]))
+                if len(family_buffer) == 4096:
+                    _stage_rows(staging, "families", family_buffer)
+                    family_buffer.clear()
+                for index in sorted(component, key=lambda i: (
+                    rank[piece_keys[i][0]], pieces[piece_keys[i]].chrom, pieces[piece_keys[i]].start, piece_keys[i][1],
+                )):
+                    key = piece_keys[index]
+                    block = pieces[key]
+                    row = (family_id, *key, block.chrom, block.start, block.end, block.mapping_status,
+                           block.classification, origins[key]["original_block_id"],
+                           "yes" if depths[key[0]] == depth else "no")
+                    if block_aware:
+                        coarse = coarse_by_piece[index]
+                        row += ("yes" if family_eligible(block) else "no", coarse_families[coarse], coarse_keys[coarse][1])
+                    yield family_id, row
+
+        # Stage both tables a component at a time. The writer streams them in
+        # family-ID order while preserving each component's canonical row order.
+        for batch in _batches(piece_rows(), 16384):
+            _stage_rows(staging, "pieces", batch)
+        _stage_rows(staging, "families", family_buffer)
+        staging.commit()
+        log_memory_phase("finalization", "staged family and piece tables", started=started)
 
     writers = {
         **coarse_writers,
-        "families.tsv": lambda p: _table(p, family_fields, family_rows),
-        "pieces.tsv": lambda p: _table(p, piece_fields, piece_rows),
+        "families.tsv": lambda p: _write_staged(p, spool, "families", family_fields),
+        "pieces.tsv": lambda p: _write_staged(p, spool, "pieces", piece_fields),
     }
     if compact_evidence:
         return {**writers, SUPPORT_DATABASE: database.replace}

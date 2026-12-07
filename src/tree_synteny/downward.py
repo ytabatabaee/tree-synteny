@@ -38,7 +38,7 @@ from .io import (
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import RefinedPieces, index_issues
-from .utils import accepted_mapping, log_memory_phase
+from .utils import WrittenDigest, accepted_mapping, hashed_text_writer, log_memory_phase
 
 DOWNWARD_SCHEMA_VERSION = "7"
 DOWNWARD_POLICY_VERSION = "7"
@@ -636,21 +636,22 @@ def _occurrence_writers(prefix, tables, pieces, lineage):
     def write_nodes(path):
         index = RefinedPieces(pieces, lineage)
         rows = iter_node_occurrences(tables["node_occurrences.tsv"])
-        write_node_occurrences(path, _split_node_occurrences(rows, index))
+        return write_node_occurrences(path, _split_node_occurrences(rows, index), checksum=True)
 
     def write_leaves(path):
         index = RefinedPieces(pieces, lineage)
         rows = iter_leaf_occurrences(tables["leaf_occurrences.tsv"])
-        write_leaf_occurrences(path, _split_leaf_occurrences(rows, index))
+        return write_leaf_occurrences(path, _split_leaf_occurrences(rows, index), checksum=True)
 
     return {prefix + "node_occurrences.tsv": write_nodes,
             prefix + "leaf_occurrences.tsv": write_leaves}
 
 
 def _write_json(path, value):
-    with path.open("w", encoding="utf-8") as stream:
+    with hashed_text_writer(path) as (stream, digest):
         json.dump(value, stream, sort_keys=True, indent=2)
         stream.write("\n")
+    return WrittenDigest(digest.hexdigest())
 
 
 def _memory_log(phase, *, started=None):
@@ -852,7 +853,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
                 raise ValueError("downward conservation failed")
             node_rows.append(stats)
             prefix = f"nodes/{node}/"
-            writers[prefix + "blocks.tsv"] = lambda p, rows=pieces: write_node_blocks(p, rows)
+            writers[prefix + "blocks.tsv"] = lambda p, rows=pieces: write_node_blocks(p, rows, checksum=True)
             writers.update(_occurrence_writers(prefix, inputs[node], pieces, lineage))
             if not compact_output:
                 writers[prefix + "breakpoints.json"] = lambda p, source=scratch / f"{node}.json": source.replace(p)
@@ -863,7 +864,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
                     child_pieces, child_lineage = refinements[child]
                     writers[f"nodes/{child}/parent_edge_runs.tsv"] = (
                         lambda p, runs=edges[node, child], ps=child_pieces, ls=child_lineage:
-                        write_edge_mapping_runs(p, _iter_clipped_runs(runs, ps, ls))
+                        write_edge_mapping_runs(p, _iter_clipped_runs(runs, ps, ls), checksum=True)
                     )
         del cuts
         minimum = packages[plan.root.node_id].manifest.get("parameters", {}).get("min_block_length", 1)
@@ -882,7 +883,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
 
             def write(path, writer=writer):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                writer(path)
+                return writer(path)
 
             wrapped[name] = write
 

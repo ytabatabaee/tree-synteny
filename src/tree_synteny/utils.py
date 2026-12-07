@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import resource
 import sys
+from contextlib import contextmanager
 from hashlib import sha256
+from io import BufferedWriter, FileIO, TextIOWrapper
 from pathlib import Path
 from time import perf_counter
 
@@ -36,6 +38,31 @@ def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
         while chunk := handle.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+class _DigestFile(FileIO):
+    def __init__(self, path):
+        super().__init__(path, "w")
+        self.digest = sha256()
+
+    def write(self, data):
+        written = super().write(data)
+        self.digest.update(memoryview(data)[:written])
+        return written
+
+
+class WrittenDigest(str):
+    """SHA-256 of the completed file returned by a checkpoint writer."""
+
+
+@contextmanager
+def hashed_text_writer(path):
+    """Hash the UTF-8 bytes written by the buffered text stream."""
+    with (
+        _DigestFile(path) as raw,
+        TextIOWrapper(BufferedWriter(raw), encoding="utf-8", newline="") as text,
+    ):
+        yield text, raw.digest
 
 
 def compose_strands(first: str, second: str) -> str:
