@@ -9,6 +9,7 @@ from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .checkpoints import open_table
 from .exact_evidence import SUPPORT_DATABASE, coarse_projections, has_index, open_index
 from .projection import union_intervals
 from .runner import CHECKPOINT_SCHEMA_VERSION, _can_reuse, _write_checkpoint_files
@@ -22,7 +23,7 @@ _FIELDS = (
 
 
 def _rows(path):
-    with path.open(newline="", encoding="utf-8") as stream:
+    with open_table(path) as stream:
         yield from csv.DictReader(stream, delimiter="\t")
 
 
@@ -34,12 +35,18 @@ def _table(path, fields, records):
     return WrittenDigest(digest.hexdigest())
 
 
-def _partition_edges(source, directory, edge_ids):
+def _partition_edges(source, directory, edge_ids, *, members=None):
     """Stream exact accepted rows to per-edge files before top-down traversal."""
     def edge_key(row):
         return row["parent_node"], row["child_node"]
 
     for edge, rows in groupby(_rows(source), key=edge_key):
+        if members is not None:
+            parent, child = (members.get(node, set()) for node in edge)
+            if not parent or not child:
+                continue
+            rows = (row for row in rows if row["parent_coarse_block_id"] in parent
+                    and row["child_coarse_block_id"] in child)
         with (directory / str(edge_ids[edge])).open("a") as stream:
             for row in rows:
                 if row["coarse_family_link"] == "yes":

@@ -433,6 +433,20 @@ def _export_descendants(args):
     return 0
 
 
+def _reconstruct_chromosomes(args):
+    from .chromosome_reconstruction import ReconstructionConfig, reconstruct_chromosomes
+
+    config = ReconstructionConfig(
+        gain_rate=args.gain_rate, loss_rate=args.loss_rate, min_posterior=args.min_posterior,
+        min_support=args.min_support, min_marker_span=args.min_marker_span,
+        max_gap=args.max_gap, default_branch_length=args.default_branch_length,
+    )
+    result = reconstruct_chromosomes(args.run_dir, args.output_dir, args.ancestor, tree=args.tree, config=config)
+    print(f"wrote {result['fragments']} ancestral chromosome fragments for {args.ancestor} "
+          f"with {result['accepted_joins']} supported joins")
+    return 0
+
+
 def _visualize_run(args: argparse.Namespace) -> int:
     from .visualize import visualize_run
     result = visualize_run(args.run_dir, args.node, args.output, args.chrom, args.start, args.end, args.max_blocks)
@@ -692,6 +706,22 @@ def build_parser() -> argparse.ArgumentParser:
     descendants.add_argument("--run-dir", required=True)
     descendants.add_argument("--output", required=True)
     descendants.set_defaults(func=_export_descendants)
+
+    chromosomes = subparsers.add_parser(
+        "reconstruct-chromosomes", help="infer ancestral chromosome fragments from finalized block orders",
+    )
+    chromosomes.add_argument("--run-dir", required=True, help="completed block-aware run")
+    chromosomes.add_argument("--ancestor", required=True, help="internal guide-tree node")
+    chromosomes.add_argument("--output-dir", required=True, help="new directory for fragments and join evidence")
+    chromosomes.add_argument("--tree", help="original guide tree with branch lengths (default: run-dir/hal-tree.nwk)")
+    chromosomes.add_argument("--default-branch-length", type=float, help="explicit length for edges without one")
+    chromosomes.add_argument("--gain-rate", type=float, default=0.1, help="adjacency gain rate (default: 0.1)")
+    chromosomes.add_argument("--loss-rate", type=float, default=1.0, help="adjacency loss rate (default: 1.0)")
+    chromosomes.add_argument("--min-posterior", type=float, default=0.90, help="minimum join posterior (default: 0.9)")
+    chromosomes.add_argument("--min-support", type=int, default=2, help="minimum supporting tips (default: 2)")
+    chromosomes.add_argument("--min-marker-span", type=int, default=1, help="minimum target block span in bp (default: 1)")
+    chromosomes.add_argument("--max-gap", type=int, default=10_000, help="maximum leaf gap in bp (default: 10000)")
+    chromosomes.set_defaults(func=_reconstruct_chromosomes)
 
     evidence = subparsers.add_parser("export-finalized-evidence", help="write one detailed finalization TSV")
     evidence.add_argument("--run-dir", required=True)

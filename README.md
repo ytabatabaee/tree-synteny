@@ -79,6 +79,22 @@ tree-synteny export-descendants --run-dir pilot-output \
 
 The run writes per-node checkpoints under `pilot-output/nodes/`. For the block-family alphabet, use `pilot-output/downward/coarse_families.tsv` and `coarse_blocks.tsv`. The `uncertainty_masks.tsv` table marks excluded intervals within coarse blocks. The fine `families.tsv`, `pieces.tsv`, and `edge_support.tsv` tables describe the evidence behind exact links. [Compact runs can export the detailed evidence on demand](docs/DOWNWARD_REFINEMENT.md). The exported `descendants.tsv` gives extant coordinates relative to the highest eligible pieces.
 
+## Ancestral chromosome fragments
+
+Use `reconstruct-chromosomes` on a completed block-aware run. It follows the ends of the target ancestor's coarse blocks to extant assemblies through accepted exact mappings. It scores observed joins with a two-state gain/loss model on the guide tree and assembles supported joins into linear fragments. Leaves outside the target clade contribute outgroup evidence when their block ends are traceable.
+
+```sh
+tree-synteny reconstruct-chromosomes \
+  --run-dir pilot-output --tree examples/pilot_tree/pilot.nwk \
+  --ancestor root --default-branch-length 0.1 --output-dir pilot-fragments
+```
+
+The output contains signed marker orders in `fragments.tsv`, candidate joins and their evidence in `joins.tsv`, and the settings and input checksums in `manifest.json`. A leaf supports a join when the two signed ends are traced to consecutive, non-overlapping blocks on the same sequence within `--max-gap` bp. A competing observed adjacency provides evidence of absence when both ends are observable. Missing, overlapping, or ambiguously placed ends contribute unknown evidence.
+
+Gain and loss rates use the units of the supplied branch lengths. The defaults of 0.1 and 1.0 are starting values for sensitivity analysis. The example's branch length is illustrative. Use the original guide topology and branch lengths appropriate to the analysis. Singletons and unresolved fragment ends remain in the export. Fragment ends represent breaks in reconstruction support, which can include scaffold boundaries or gaps in the alignment.
+
+The command reads saved exact evidence. For detailed checkpoints it scans the edge support TSV and stages only coarse links for families represented at the target. Compact checkpoints use the indexed SQLite evidence.
+
 ## Documentation
 
 - [Run from a HAL file with local workers or Slurm](docs/HAL_WORKFLOW.md)

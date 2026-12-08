@@ -16,6 +16,7 @@ class TreeNode:
     node_id: str
     label: str | None
     children: tuple[TreeNode, ...] = ()
+    branch_length: str | None = None
 
     @property
     def is_leaf(self) -> bool:
@@ -97,28 +98,31 @@ class _Parser:
                 raise TreeError("malformed Newick: expected ',' or ')'")
             if self.require_binary and len(children) != 2:
                 raise TreeError("polytomies are not supported without an explicit resolution policy")
-            label = self._label_or_none()
+            label, length = self._label_and_length()
             node_id = label or self._next_internal_id()
             child_ids = {child.node_id for child in children}
             if node_id in child_ids:
                 raise TreeError(f"duplicate guide-tree node ID: {node_id}")
-            return TreeNode(node_id, label, tuple(children))
-        label = self._label_or_none()
+            return TreeNode(node_id, label, tuple(children), length)
+        label, length = self._label_and_length()
         if not label:
             raise TreeError("malformed Newick: leaf nodes must be named")
-        return TreeNode(label, label)
+        return TreeNode(label, label, branch_length=length)
 
-    def _label_or_none(self) -> str | None:
+    def _label_and_length(self) -> tuple[str | None, str | None]:
         self._skip_ws()
         start = self.index
         while self.index < len(self.text) and self.text[self.index] not in ",():;":
             self.index += 1
         label = self.text[start : self.index].strip()
+        length = None
         if self._peek() == ":":
             self.index += 1
+            start = self.index
             while self.index < len(self.text) and self.text[self.index] not in ",();":
                 self.index += 1
-        return label or None
+            length = self.text[start : self.index].strip()
+        return label or None, length
 
     def _next_internal_id(self) -> str:
         self.internal_index += 1
