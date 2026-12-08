@@ -18,9 +18,10 @@ def has_index(directory):
 
 
 def save_index(connection, edges, row_ranges, piece_keys, disconnected, coarse_links):
-    """Retain the existing exact support spool and index its identities."""
+    """Attach exact-evidence identities in the caller's committed transaction."""
     coarse_keys, coarse_by_piece, accepted = coarse_links
     connection.executescript("""
+        BEGIN;
         CREATE TABLE edge (id INTEGER PRIMARY KEY, parent TEXT, child TEXT,
                            first_row INTEGER, last_row INTEGER, UNIQUE (parent, child));
         CREATE TABLE piece (id INTEGER PRIMARY KEY, name TEXT, coarse INTEGER, connected INTEGER);
@@ -51,6 +52,7 @@ def save_index(connection, edges, row_ranges, piece_keys, disconnected, coarse_l
         (i, name) for i, (_, name) in enumerate(coarse_keys)
     ))
     connection.executemany("INSERT INTO coarse_link VALUES (?, ?)", sorted(accepted))
+    connection.execute("DROP TABLE support_ranges")
 
 
 def open_index(path):

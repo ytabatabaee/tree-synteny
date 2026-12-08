@@ -35,11 +35,15 @@ The memory log reports support collection, fine and coarse connectivity, and che
 
 ## Checkpoint identity
 
-The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Finalization checks the upward manifest chain and verifies each required TSV as it reads it for the first time. Resume verifies the same input tables and the completed downward outputs.
+The upward schema is 0.14.0. The finalized schema and policy are both version 7. Fine pieces are classified from their clipped spatial evidence, and the output records both their upward lineage and their coarse block membership. Finalization checks the upward manifest chain and verifies each required TSV as it reads it for the first time. Resuming a completed run verifies the same input tables and the completed downward outputs.
+
+Compact block-aware finalization decodes each edge once into a packed coordinate cache. The cache retains the order of the clipped mappings, including uncertain mappings, so the detailed exports can recover their original provenance. Coarse blocks with several candidate neighbors still have to pass the exact interval connectivity check. A block with a single candidate neighbor already satisfies that check.
+
+When resuming an interrupted compact run, the finalizer reuses completed phases from `run/.downward-stages/`. The phase checkpoints are tied to the upward manifest checksums and input file identities. They include decoded edges, boundary cuts, breakpoint counts, exact support, and fine and coarse family links. The run still publishes `downward/COMPLETE` only after all output tables are ready. A successful publication removes that run's phase files. Allow extra disk space for the phase files when retrying a large run.
 
 For a compact run with a tight memory allocation, set `TREE_SYNTENY_BOUNDARY_BACKEND=sqlite`. This uses a temporary SQLite database for the boundary index, pending coordinates and visited coordinates. It needs SQLite R-tree support and increases scratch traffic. Coordinates are checked as integers after each index lookup. Both backends apply the same boundary rules.
 
-Set `TREE_SYNTENY_MEMORY_LOG=1` and `TREE_SYNTENY_SUPPORT_PROFILE=1` to record cumulative timings for decoding saved mappings, clipping exact support and inserting the resulting rows. The timings include the edge order and row counts.
+Set `TREE_SYNTENY_MEMORY_LOG=1` and `TREE_SYNTENY_SUPPORT_PROFILE=1` to record cumulative timings for reading edge rows, clipping exact support, and inserting the resulting rows. The timings include the edge order and row counts. In compact mode, the read timings measure the packed cache and the preparation log covers initial TSV decoding.
 
 For a full integrity audit that also covers archived reports and provenance, pass the completed checkpoint directories to `audit-checkpoints`.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 from array import array
 from bisect import bisect_right
@@ -26,6 +27,8 @@ from .checkpoints import (
     read_checkpoint_manifest,
 )
 from .exact_evidence import SUPPORT_FORMAT
+from .finalization_edges import edge_accepted, edge_ambiguous_barrier, pack_edge
+from .finalization_stages import phase_tables, stage_root
 from .io import (
     iter_edge_mapping_runs,
     iter_leaf_occurrences,
@@ -41,7 +44,7 @@ from .io import (
 from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import RefinedPieces, index_issues
 from .tree import incoming_edges
-from .utils import WrittenDigest, accepted_mapping, hashed_text_writer, log_memory_phase
+from .utils import WrittenDigest, hashed_text_writer, log_memory_phase
 
 DOWNWARD_SCHEMA_VERSION = "7"
 DOWNWARD_POLICY_VERSION = "7"
@@ -264,9 +267,8 @@ def _project_events(parent, child, runs, boundaries, local_evidence, cuts=None, 
             uncertain = (
                 status in {"ambiguous", "unaligned"}
                 or classification in {"ambiguous", "complex"}
-                or not accepted_mapping(run)
-                or run.inherited_barrier_status == "ambiguous"
-                or run.current_edge_barrier_status == "ambiguous"
+                or not edge_accepted(run)
+                or edge_ambiguous_barrier(run)
                 or (local_evidence is None
                     and len(alternatives[(run.child_block_id, run.child_occurrence_id, run.copy_id)]) > 1)
             )
@@ -520,7 +522,7 @@ def _boundary_indexes(packages, edges):
 def _accepted_boundary_mappings(edges):
     for runs in edges.values():
         for run in runs:
-            if not accepted_mapping(run):
+            if not edge_accepted(run):
                 continue
             child, parent = (run.child_node, run.child_chrom), (run.parent_node, run.parent_chrom)
             strand = 1 if run.strand == "+" else -1
@@ -699,7 +701,7 @@ def _input_tables(plan, directories, manifests, block_aware):
     return inputs
 
 
-def _edge_sources(plan, inputs, scratch, block_aware):
+def _edge_sources(plan, inputs, scratch, block_aware, *, packed=None):
     from .block_inputs import normalize_edge_runs
     from .runner import _link_or_copy
 
@@ -721,6 +723,8 @@ def _edge_sources(plan, inputs, scratch, block_aware):
                 snapshot = directory / table.path.name
                 _link_or_copy(table.path, snapshot)
                 runs = _StoredEdgeRuns(replace(table, path=snapshot), issues)
+                if packed is not None:
+                    runs = pack_edge(packed, f"edge-{ordinal}-{side}", step.node_id, child, runs)
             else:
                 runs = normalize_edge_runs(iter_edge_mapping_runs(table))
             edges[step.node_id, child] = runs
@@ -728,13 +732,84 @@ def _edge_sources(plan, inputs, scratch, block_aware):
     return edges
 
 
-def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False,
-                allow_polytomy=False):
+@dataclass(frozen=True, slots=True)
+class _SavedCuts:
+    tables: dict[str, CheckpointTable]
+    structural: bool
+
+    def __getitem__(self, node):
+        cuts = defaultdict(set)
+        with self.tables[node].open_text() as stream:
+            for line in stream:
+                block, coordinate, marked = line.rstrip("\n").split("\t")
+                if not self.structural or marked == "1":
+                    cuts[block].add(int(coordinate))
+        return cuts
+
+
+def _compact_cuts(packages, edges, seeds, scratch, phases):
+    disk = os.environ.get("TREE_SYNTENY_BOUNDARY_BACKEND") == "sqlite"
+    if disk:
+        from .boundary_store import close_disk_boundaries
+
+        close = partial(
+            close_disk_boundaries, packages, _accepted_boundary_mappings(edges),
+            partial(_boundary_seeds, packages, seeds), scratch,
+        )
+    else:
+        close = partial(_close_compact_boundary_partitions, packages, edges, seeds)
+    result = None
+
+    def write(path, node):
+        nonlocal result
+        if result is None:
+            result = close()
+        cuts, structural = result
+        with hashed_text_writer(path) as (stream, digest):
+            structural_cuts = structural[node]
+            for block, points in cuts[node].items():
+                retained = structural_cuts.get(block, ())
+                for point in sorted(points):
+                    stream.write(f"{block}\t{point}\t{int(point in retained)}\n")
+        return WrittenDigest(digest.hexdigest())
+
+    names = {node: f"cuts-{index}.tsv" for index, node in enumerate(packages)}
+    tables = phase_tables(phases, "boundary-cuts", {name: partial(write, node=node) for node, name in names.items()})
+    if result is not None and not disk:
+        return result
+    by_node = {node: tables[name] for node, name in names.items()}
+    return _SavedCuts(by_node, False), _SavedCuts(by_node, True)
+
+
+def _summarize_breakpoints(packages, refinements, edges, evidence, cut_origins, root, scratch, *, compact):
+    counts = {}
+    for (parent, child), runs in edges.items():
+        phase = "summarizing breakpoints" if compact else "writing breakpoint audit"
+        _memory_log(f"{phase} for {child}")
+        boundaries = _boundary_origins(parent, refinements[parent][0], cut_origins)
+        events = _project_events(packages[parent], packages[child], runs, boundaries, evidence.get(child),
+                                 details=not compact)
+        counts[child] = (_breakpoint_statistics(events) if compact
+                         else _write_breakpoint_audit(scratch / f"{child}.json", events))
+    counts[root] = (_breakpoint_statistics(()) if compact
+                    else _write_breakpoint_audit(scratch / f"{root}.json", ()))
+    return counts
+
+
+def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False, allow_polytomy=False):
     """Read upward checkpoints; atomically write an independent downward tree.
 
     Repeated execution always starts from immutable upward inputs, making both
     recomputation and validated resume byte-identical. No HAL tools are called.
     """
+    from .workflow import _lock
+
+    output = Path(output_dir)
+    with _lock(output / ".locks" / "downward.lock"):
+        return _refine_tree(tree_path, node_map_path, output, resume, compact_output, allow_polytomy)
+
+
+def _refine_tree(tree_path, node_map_path, output, resume, compact_output, allow_polytomy):
     from .runner import (
         CHECKPOINT_SCHEMA_VERSION,
         NodePackage,
@@ -743,7 +818,6 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
     )
     from .tree import build_traversal_plan
 
-    output = Path(output_dir)
     plan = build_traversal_plan(tree_path, node_map_path, allow_polytomy=allow_polytomy)
     _memory_log("loading upward checkpoint manifests")
     directories = {node: output / "nodes" / node for node in plan.node_to_hal}
@@ -813,13 +887,19 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             table = tables.get("local_evidence.tsv")
             evidence[node] = LocalEvidence(iter_node_blocks(table) if table is not None else ())
     _memory_log("indexed local evidence")
-    with TemporaryDirectory(prefix=".downward-events-", dir=output) as temporary:
+    persistent = stage_root(output, identity, inputs) if compact_evidence and resume else None
+    if persistent is not None:
+        persistent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".downward-events-", dir=persistent or output) as temporary:
         scratch = Path(temporary)
-        edges = _edge_sources(plan, inputs, scratch, block_aware)
+        phases = (persistent or scratch) if compact_evidence else None
+        edges = _edge_sources(plan, inputs, scratch, block_aware, packed=phases)
         seeds = {node: local.eligibility_cuts(packages[node].blocks) for node, local in evidence.items()}
         _memory_log("starting boundary closure")
         cut_origins = structural = None
-        if compact_output and os.environ.get("TREE_SYNTENY_BOUNDARY_BACKEND") == "sqlite":
+        if phases is not None:
+            cuts, structural = _compact_cuts(packages, edges, seeds, scratch, phases)
+        elif compact_output and os.environ.get("TREE_SYNTENY_BOUNDARY_BACKEND") == "sqlite":
             from .boundary_store import close_disk_boundaries
 
             cuts, structural = close_disk_boundaries(
@@ -843,18 +923,18 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
             }
         del structural
         _memory_log("built fine and coarse refinements")
-        breakpoint_counts = {}
-        for (parent, child), runs in edges.items():
-            phase = "summarizing breakpoints" if compact_output else "writing breakpoint audit"
-            _memory_log(f"{phase} for {child}")
-            boundaries = _boundary_origins(parent, refinements[parent][0], cut_origins)
-            events = _project_events(packages[parent], packages[child], runs, boundaries, evidence.get(child),
-                                     details=not compact_output)
-            breakpoint_counts[child] = (_breakpoint_statistics(events) if compact_output
-                                        else _write_breakpoint_audit(scratch / f"{child}.json", events))
         root = plan.root.node_id
-        breakpoint_counts[root] = (_breakpoint_statistics(()) if compact_output
-                                   else _write_breakpoint_audit(scratch / f"{root}.json", ()))
+        summarize = partial(_summarize_breakpoints, packages, refinements, edges, evidence,
+                            cut_origins, root, scratch, compact=compact_output)
+        if phases is None:
+            breakpoint_counts = summarize()
+        else:
+            table = phase_tables(phases, "breakpoint-counts", {
+                "counts.json": lambda p, summarize=summarize: _write_json(p, summarize()),
+            })
+            with table["counts.json"].open_text() as stream:
+                breakpoint_counts = json.load(stream)
+        del summarize
         del cut_origins, evidence
 
         node_rows, writers = [], {}
@@ -888,7 +968,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
         _memory_log("building block families")
         writers.update(family_writers(
             packages, refinements, edges, node_order, minimum, scratch=scratch, inputs=inputs,
-            coarse_refinements=coarse_refinements, compact_evidence=compact_evidence,
+            coarse_refinements=coarse_refinements, compact_evidence=compact_evidence, phases=phases,
         ))
         del coarse_refinements, refinements, packages
         _memory_log("built block families", started=family_started)
@@ -910,5 +990,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
         if compact_evidence:
             manifest["evidence_format"] = SUPPORT_FORMAT
         _write_checkpoint_files(final, wrapped, manifest)
+    if persistent is not None:
+        shutil.rmtree(persistent, ignore_errors=True)
     _memory_log("published downward checkpoint", started=write_started)
     return node_rows

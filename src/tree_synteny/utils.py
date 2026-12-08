@@ -56,6 +56,13 @@ class WrittenDigest(str):
 
 
 @contextmanager
+def hashed_binary_writer(path):
+    """Hash a binary checkpoint as its bytes are written."""
+    with _DigestFile(path) as raw, BufferedWriter(raw) as stream:
+        yield stream, raw.digest
+
+
+@contextmanager
 def hashed_text_writer(path):
     """Hash the UTF-8 bytes written by the buffered text stream."""
     with (

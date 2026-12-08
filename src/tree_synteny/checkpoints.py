@@ -65,14 +65,21 @@ class CheckpointTable:
         if checksum != self.checksum:
             raise CheckpointError(f"checksum mismatch for {self.path}")
 
-    @contextmanager
     def open_text(self):
+        return self._open_checked(text=True)
+
+    def open_binary(self):
+        return self._open_checked(text=False)
+
+    @contextmanager
+    def _open_checked(self, *, text):
         with self.path.open("rb", buffering=0) as raw:
             stamp = _file_stamp(raw)
             if self._verified_stamp is not None and stamp != self._verified_stamp:
                 raise CheckpointError(f"checkpoint input changed between reads: {self.path}")
             checked = _ChecksumStream(raw) if self._verified_stamp is None else None
-            with TextIOWrapper(BufferedReader(checked or raw), encoding="utf-8", newline="") as stream:
+            buffer = BufferedReader(checked or raw)
+            with (TextIOWrapper(buffer, encoding="utf-8", newline="") if text else buffer) as stream:
                 yield stream
                 if checked is not None and not checked.eof:
                     while stream.read(1024 * 1024):

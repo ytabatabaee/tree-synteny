@@ -10,8 +10,9 @@ import sqlite3
 from array import array
 from bisect import bisect_right
 from collections import defaultdict, deque
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
+from functools import partial
 from io import StringIO
 from itertools import chain, groupby, islice
 from operator import attrgetter, itemgetter
@@ -24,6 +25,8 @@ from .block_inputs import stable_id
 from .checkpoints import checkpoint_table, open_table, read_checkpoint_manifest
 from .exact_evidence import SUPPORT_DATABASE, has_index, open_index, save_index
 from .extract import _IntervalIndex
+from .finalization_edges import edge_accepted
+from .finalization_stages import publish_database, tune_sqlite
 from .io import iter_node_blocks, write_edge_mapping_runs
 from .local_evidence import family_eligible
 from .models import EdgeMappingRun, LeafOccurrence, UnmappedEdgeEvidence
@@ -164,9 +167,10 @@ def _eligible_coarse_intervals(connection, coarse_by_piece, disconnected):
             yield coarse_by_piece[parent], coarse_by_piece[child], p0, p1, q0, q1
 
 
-def _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected):
+def _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected, *, scratch=None):
     # The value for each block and neighbouring node is its sole compatible
     # block, or None if more than one distinct block competes on that edge.
+    started = perf_counter()
     neighbours = {}
     for parent, child, *_ in _eligible_coarse_intervals(connection, coarse_by_piece, disconnected):
         for block, other in ((parent, child), (child, parent)):
@@ -178,34 +182,69 @@ def _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnecte
         if other is not None and block < other and neighbours.get((other, coarse_keys[block][0])) == block
     }
     del neighbours
-    if not candidates:
+    degree = bytearray(len(coarse_keys))
+    for pair in candidates:
+        for block in pair:
+            if degree[block] < 2:
+                degree[block] += 1
+    branching = degree.count(2)
+    log_memory_phase("finalization", f"found {len(candidates):,} reciprocal coarse candidates; "
+                     f"{branching:,} blocks need an interval check", started=started)
+    # All ranges for a single neighbour already belong to one graph vertex.
+    if not branching:
         return candidates
 
     def incident_rows():
         for parent, child, p0, p1, q0, q1 in _eligible_coarse_intervals(connection, coarse_by_piece, disconnected):
             if (min(parent, child), max(parent, child)) in candidates:
-                yield parent, p0, p1, child
-                yield child, q0, q1, parent
+                if degree[parent] == 2:
+                    yield parent, p0, p1, child
+                if degree[child] == 2:
+                    yield child, q0, q1, parent
 
     # Distinct ranges suffice for the support-connectivity check. Keeping the
     # sorted ranges on disk avoids two Python incidence records per support row.
-    connection.execute(
-        "CREATE TABLE incident (block INTEGER, lo INTEGER, hi INTEGER, neighbour INTEGER, "
-        "PRIMARY KEY (block, lo, hi, neighbour)) WITHOUT ROWID",
-    )
-    connection.executemany("INSERT OR IGNORE INTO incident VALUES (?, ?, ?, ?)", incident_rows())
-    rows = connection.execute("SELECT block, lo, hi, neighbour FROM incident ORDER BY block, lo, hi, neighbour")
     rejected = set()
-    for block, group in groupby(rows, itemgetter(0)):
-        _, connected = _children_share_support((lo, hi, other) for _, lo, hi, other in group)
-        if not connected:
-            rejected.add(block)
-    connection.execute("DROP TABLE incident")
+    with (nullcontext(connection) if scratch is None else closing(sqlite3.connect(scratch))) as incident:
+        if scratch is not None:
+            incident.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-65536;")
+        incident.execute(
+            "CREATE TABLE incident (block INTEGER, lo INTEGER, hi INTEGER, neighbour INTEGER, "
+            "PRIMARY KEY (block, lo, hi, neighbour)) WITHOUT ROWID",
+        )
+        started = perf_counter()
+        before = incident.total_changes
+        incident.executemany("INSERT OR IGNORE INTO incident VALUES (?, ?, ?, ?)", incident_rows())
+        log_memory_phase("finalization", f"indexed {incident.total_changes - before:,} coarse incident intervals",
+                         started=started)
+        rows = incident.execute("SELECT block, lo, hi, neighbour FROM incident ORDER BY block, lo, hi, neighbour")
+        for block, group in groupby(rows, itemgetter(0)):
+            _, connected = _children_share_support((lo, hi, other) for _, lo, hi, other in group)
+            if not connected:
+                rejected.add(block)
+        if scratch is None:
+            incident.execute("DROP TABLE incident")
+    if scratch is not None:
+        scratch.unlink()
     return {(a, b) for a, b in candidates if a not in rejected and b not in rejected}
 
 
+def _saved_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected, work, phases):
+    checkpoint = phases / "coarse-links.sqlite"
+    if checkpoint.is_file():
+        log_memory_phase("finalization", "reusing coarse family links checkpoint")
+        with open_index(checkpoint) as saved:
+            return set(saved.execute("SELECT a, b FROM links"))
+    accepted = _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected,
+                                      scratch=work / "coarse-incidence.sqlite")
+    with publish_database(checkpoint) as saved:
+        saved.execute("CREATE TABLE links (a INTEGER, b INTEGER)")
+        saved.executemany("INSERT INTO links VALUES (?, ?)", accepted)
+    return accepted
+
+
 def _coarse_tables(refinements, pieces, origins, piece_keys, connection, disconnected,
-                   depths, root, min_length, spool, staging):
+                   depths, root, min_length, spool, staging, *, phases=None):
     """Lift only unopposed, connected exact family links to structural blocks."""
     blocks, original_ids = {}, {}
     by_origin = defaultdict(list)
@@ -230,7 +269,10 @@ def _coarse_tables(refinements, pieces, origins, piece_keys, connection, disconn
             raise ValueError(f"fine piece crosses its coarse partition: {piece.block_id}")
         coarse_by_piece.append(coarse_ids[key[0], block.block_id])
     del starts, by_origin
-    accepted = _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected)
+    if phases is None:
+        accepted = _accepted_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected)
+    else:
+        accepted = _saved_coarse_links(connection, coarse_keys, coarse_by_piece, disconnected, spool.parent, phases)
     family_ids = [""] * len(coarse_keys)
     anchors = bytearray(len(coarse_keys))
 
@@ -307,7 +349,7 @@ def _exact_support(refinements, edge_runs, piece_ids, block_aware, profile=None)
     parent_indexes = {}
     for edge_id, runs in enumerate(edge_runs):
         for run_id, run in enumerate(runs):
-            if not accepted_mapping(run):
+            if not edge_accepted(run):
                 continue
             if run.parent_node != parent_node:
                 started = perf_counter()
@@ -487,8 +529,62 @@ def _unmapped_tables(tables):
     return (table for name, table in tables.items() if name.endswith("_unmapped_edge_evidence.tsv"))
 
 
+def _stage_support(database, refinements, edge_runs, piece_ids, block_aware):
+    if database.is_file():
+        log_memory_phase("finalization", "reusing exact family support checkpoint")
+        return
+    with publish_database(database) as connection:
+        connection.execute(
+            "CREATE TABLE support (edge INTEGER, run INTEGER, parent INTEGER, child INTEGER, "
+            "p0 INTEGER, p1 INTEGER, q0 INTEGER, q1 INTEGER, eligible INTEGER, reverse INTEGER)",
+        )
+        started = perf_counter()
+        log_memory_phase("finalization", "spooling exact family support")
+        row_ranges = _spool_exact_support(connection, refinements, edge_runs, piece_ids, block_aware)
+        log_memory_phase("finalization", f"spooled {connection.total_changes:,} exact support rows", started=started)
+        started = perf_counter()
+        connection.execute("CREATE INDEX eligible_by_parent ON support (parent, p0, p1, child) WHERE eligible")
+        log_memory_phase("finalization", "indexed family support", started=started)
+        connection.execute("CREATE TABLE support_ranges (edge INTEGER PRIMARY KEY, first_row INTEGER, last_row INTEGER)")
+        connection.executemany("INSERT INTO support_ranges VALUES (?, ?, ?)",
+                               ((edge, *bounds) for edge, bounds in row_ranges.items()))
+
+
+def _read_fine_links(path):
+    with open_index(path) as saved:
+        yield from saved.execute("SELECT parent, child FROM links ORDER BY rowid")
+
+
+def _saved_fine_links(connection, phases, block_aware):
+    checkpoint = phases / "fine-links.sqlite"
+    disconnected = set()
+    if not checkpoint.is_file():
+        with publish_database(checkpoint) as saved:
+            saved.executescript("CREATE TABLE links (parent INTEGER, child INTEGER); "
+                                "CREATE TABLE disconnected (parent INTEGER PRIMARY KEY);")
+            saved.executemany("INSERT INTO links VALUES (?, ?)", _fine_links(connection, disconnected, block_aware))
+            saved.executemany("INSERT INTO disconnected VALUES (?)", ((parent,) for parent in disconnected))
+    else:
+        log_memory_phase("finalization", "reusing fine family links checkpoint")
+        with open_index(checkpoint) as saved:
+            disconnected.update(parent for (parent,) in saved.execute("SELECT parent FROM disconnected"))
+    return _read_fine_links(checkpoint), disconnected
+
+
+def _ensure_exact_index(connection, edge_keys, piece_keys, disconnected, coarse_links):
+    indexed = connection.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='exact_rows'").fetchone()
+    if indexed:
+        log_memory_phase("finalization", "reusing compact exact support index")
+        return
+    started = perf_counter()
+    ranges = {edge: (first, last) for edge, first, last in connection.execute("SELECT * FROM support_ranges")}
+    with connection:
+        save_index(connection, edge_keys, ranges, piece_keys, disconnected, coarse_links)
+    log_memory_phase("finalization", "indexed compact exact support", started=started)
+
+
 def family_writers(packages, refinements, edges, node_order, min_length, *, scratch, inputs,
-                   coarse_refinements=None, compact_evidence=False):
+                   coarse_refinements=None, compact_evidence=False, phases=None):
     """Build families with disk-backed support and output rows."""
     block_aware = coarse_refinements is not None
     pieces, origins = {}, {}
@@ -504,7 +600,7 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, scra
     piece_ids = {key: i for i, key in enumerate(piece_keys)}
     edge_keys = sorted(edges)
     edge_runs = tuple(edges[key] for key in edge_keys)
-    database = scratch / "family-support.sqlite"
+    database = (phases or scratch) / "family-support.sqlite"
     spool = scratch / "family-tables.sqlite"
     disconnected = set()
     root = node_order[0]
@@ -516,13 +612,10 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, scra
                     "classification", "original_block_id", "anchor")
     if block_aware:
         piece_fields += ("family_eligible", "coarse_family_id", "coarse_block_id")
+    _stage_support(database, refinements, edge_runs, piece_ids, block_aware)
+    del piece_ids
     with closing(sqlite3.connect(database)) as connection, closing(sqlite3.connect(spool)) as staging:
-        connection.executescript(
-            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; "
-            "PRAGMA cache_size = -65536; PRAGMA temp_store = FILE; "
-            "CREATE TABLE support (edge INTEGER, run INTEGER, parent INTEGER, child INTEGER, "
-            "p0 INTEGER, p1 INTEGER, q0 INTEGER, q1 INTEGER, eligible INTEGER, reverse INTEGER);",
-        )
+        tune_sqlite(connection, durable=phases is not None)
         staging.executescript(
             "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; "
             "PRAGMA cache_size = -65536; PRAGMA temp_store = FILE; "
@@ -531,31 +624,25 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, scra
             "CREATE TABLE coarse_families (family TEXT, raw TEXT);",
         )
         started = perf_counter()
-        log_memory_phase("finalization", "spooling exact family support")
-        row_ranges = _spool_exact_support(connection, refinements, edge_runs, piece_ids, block_aware)
-        del piece_ids
-        log_memory_phase("finalization", f"spooled {connection.total_changes:,} exact support rows", started=started)
-        started = perf_counter()
-        connection.execute("CREATE INDEX eligible_by_parent ON support (parent, p0, p1, child) WHERE eligible")
-        log_memory_phase("finalization", "indexed family support", started=started)
-        started = perf_counter()
         # Fine connectivity identifies disconnected evidence used by coarse linking.
-        components = _components(piece_keys, _fine_links(connection, disconnected, block_aware))
+        if phases is None:
+            links = _fine_links(connection, disconnected, block_aware)
+        else:
+            links, disconnected = _saved_fine_links(connection, phases, block_aware)
+        components = _components(piece_keys, links)
         first = next(components, None)
         log_memory_phase("finalization", "resolved fine family connectivity", started=started)
         if block_aware:
             started = perf_counter()
             coarse_families, coarse_writers, coarse_links = _coarse_tables(
                 coarse_refinements, pieces, origins, piece_keys, connection, disconnected, depths, root,
-                min_length, spool, staging,
+                min_length, spool, staging, phases=phases,
             )
             coarse_keys, coarse_by_piece, _ = coarse_links
             support_fields += _COARSE_FIELDS
             log_memory_phase("finalization", "resolved coarse family connectivity", started=started)
         if compact_evidence:
-            started = perf_counter()
-            save_index(connection, edge_keys, row_ranges, piece_keys, disconnected, coarse_links)
-            log_memory_phase("finalization", "indexed compact exact support", started=started)
+            _ensure_exact_index(connection, edge_keys, piece_keys, disconnected, coarse_links)
         connection.commit()
 
         started = perf_counter()
@@ -598,7 +685,9 @@ def family_writers(packages, refinements, edges, node_order, min_length, *, scra
         "pieces.tsv": lambda p: _write_staged(p, spool, "pieces", piece_fields),
     }
     if compact_evidence:
-        return {**writers, SUPPORT_DATABASE: database.replace}
+        from .runner import _link_or_copy
+
+        return {**writers, SUPPORT_DATABASE: partial(_link_or_copy, database)}
     return {
         **writers,
         "edge_support.tsv": lambda p: _table(
