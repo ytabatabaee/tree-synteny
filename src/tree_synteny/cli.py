@@ -253,6 +253,56 @@ def _hal_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reconcile_polytomy(args: argparse.Namespace) -> int:
+    from .polytomy import reconcile_polytomy
+
+    inputs = {child: Path(tsv) for child, tsv in args.child_runs}
+    if len(inputs) != len(args.child_runs):
+        raise ValueError("provide exactly one run TSV per child")
+    output = Path(args.output)
+    if any(output.resolve() == path.resolve() for path in inputs.values()):
+        raise ValueError("the output must be different from the input run TSVs")
+    result = reconcile_polytomy(
+        {child: read_parent_runs(path) for child, path in inputs.items()},
+        parent_node=args.parent_node, block_gap_policy=args.block_gap_policy,
+        max_merge_gap=args.max_merge_gap, max_child_gap=args.max_child_gap,
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    write_summary(output, result | {"version": __version__})
+    print(f"wrote {len(result['blocks'])} blocks across {len(inputs)} child lineages")
+    return 0
+
+
+def _project_polytomy_child(args: argparse.Namespace) -> int:
+    from .io import iter_edge_mapping_runs
+    from .polytomy_projection import project_polytomy_child
+    from .psl_extract import HalPslPiecewiseExtractor
+    from .utils import sha256_file
+
+    region = None
+    if args.parent_region:
+        chrom, start, end = args.parent_region
+        region = (chrom, int(start), int(end))
+    output = Path(args.output_dir)
+    if output.exists():
+        raise ValueError("use a new directory for the child projection")
+    proj = HalPslPiecewiseExtractor(args.hal)
+    rows = [row.to_parent_mapped_run() for row in iter_edge_mapping_runs(args.edge_runs)]
+    mapped, raw, summary = project_polytomy_child(
+        proj, rows, child=args.child_node, ancestor=args.parent_node, parent_region=region,
+    )
+    output.mkdir(parents=True)
+    write_parent_runs(output / "parent_runs.tsv", mapped)
+    for name, text in raw.artifacts:
+        (output / name).write_text(text, encoding="utf-8")
+    write_summary(output / "projection.json", summary | {
+        "input_edge_runs": str(Path(args.edge_runs).resolve()),
+        "input_edge_runs_sha256": sha256_file(args.edge_runs),
+    })
+    print(f"projected {len(mapped)} exact component fragments to {args.parent_node}")
+    return 0
+
+
 def _validate_tree(args: argparse.Namespace) -> int:
     parent_map = None
     if args.hal:
@@ -519,6 +569,29 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--copy-id-scope", choices=("local", "global"), default="local")
     reconcile.add_argument("--guide-tree-id")
     reconcile.set_defaults(func=_reconcile)
+
+    polytomy = subparsers.add_parser(
+        "reconcile-polytomy", help="pilot reconciliation of three or more children at one parent",
+    )
+    polytomy.add_argument("--parent-node", required=True)
+    polytomy.add_argument("--child-runs", action="append", nargs=2, metavar=("CHILD", "TSV"),
+                         required=True, help="repeat for each direct child of the unresolved node")
+    polytomy.add_argument("--block-gap-policy", choices=BLOCK_GAP_POLICIES, default="inherited")
+    polytomy.add_argument("--max-merge-gap", type=int, default=0)
+    polytomy.add_argument("--max-child-gap", type=int, default=0)
+    polytomy.add_argument("--output", required=True, help="JSON blocks, exact components, and boundary decisions")
+    polytomy.set_defaults(func=_reconcile_polytomy)
+
+    project_child = subparsers.add_parser(
+        "project-polytomy-child", help="lift saved edge components directly to a retained HAL ancestor",
+    )
+    project_child.add_argument("--hal", required=True)
+    project_child.add_argument("--child-node", required=True, help="HAL genome ID of the retained child")
+    project_child.add_argument("--parent-node", required=True, help="HAL genome ID of the retained ancestor")
+    project_child.add_argument("--edge-runs", required=True, help="selected exact runs from the original direct edge")
+    project_child.add_argument("--parent-region", nargs=3, metavar=("CHROM", "START", "END"))
+    project_child.add_argument("--output-dir", required=True)
+    project_child.set_defaults(func=_project_polytomy_child)
 
     hal_info = subparsers.add_parser("hal-info", help="inspect a HAL file and tool environment")
     hal_info.add_argument("--hal", required=True)

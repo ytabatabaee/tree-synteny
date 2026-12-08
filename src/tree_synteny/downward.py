@@ -40,6 +40,7 @@ from .io import (
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import RefinedPieces, index_issues
+from .tree import incoming_edges
 from .utils import WrittenDigest, accepted_mapping, hashed_text_writer, log_memory_phase
 
 DOWNWARD_SCHEMA_VERSION = "7"
@@ -678,14 +679,15 @@ class _StoredEdgeRuns:
 
 
 def _input_tables(plan, directories, manifests, block_aware):
-    internal = {step.node_id for step in plan.steps}
+    internal = {step.node_id: step.child_ids for step in plan.steps}
     inputs = {}
     for node, directory in directories.items():
         required = ["blocks.tsv", "node_occurrences.tsv", "leaf_occurrences.tsv"]
         optional = []
         if node in internal:
-            required.extend(("left_edge_runs.tsv", "right_edge_runs.tsv"))
-            optional.extend(("left_unmapped_edge_evidence.tsv", "right_unmapped_edge_evidence.tsv"))
+            for side, _ in incoming_edges(internal[node]):
+                required.append(f"{side}_edge_runs.tsv")
+                optional.append(f"{side}_unmapped_edge_evidence.tsv")
             if block_aware:
                 required.append("projection_issues.tsv")
         if block_aware:
@@ -711,7 +713,7 @@ def _edge_sources(plan, inputs, scratch, block_aware):
             snapshot = directory / issues.path.name
             _link_or_copy(issues.path, snapshot)
             issues = replace(issues, path=snapshot)
-        for side, child in (("left", step.left_child), ("right", step.right_child)):
+        for side, child in incoming_edges(step.child_ids):
             table = tables[f"{side}_edge_runs.tsv"]
             if block_aware:
                 # Checkpoints may be replaced atomically. Hold an immutable
@@ -726,7 +728,8 @@ def _edge_sources(plan, inputs, scratch, block_aware):
     return edges
 
 
-def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False):
+def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_output=False,
+                allow_polytomy=False):
     """Read upward checkpoints; atomically write an independent downward tree.
 
     Repeated execution always starts from immutable upward inputs, making both
@@ -741,7 +744,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
     from .tree import build_traversal_plan
 
     output = Path(output_dir)
-    plan = build_traversal_plan(tree_path, node_map_path)
+    plan = build_traversal_plan(tree_path, node_map_path, allow_polytomy=allow_polytomy)
     _memory_log("loading upward checkpoint manifests")
     directories = {node: output / "nodes" / node for node in plan.node_to_hal}
     manifests, input_checksums = {}, {}
@@ -765,7 +768,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
         if manifest["run_identity"] != common_identity:
             raise CheckpointError("stale mixed upward run identities")
     for step in plan.steps:
-        expected = {child: input_checksums[child] for child in (step.left_child, step.right_child)}
+        expected = {child: input_checksums[child] for child in step.child_ids}
         if manifests[step.node_id].get("input_checkpoint_checksums") != expected:
             raise CheckpointError("stale upward child checkpoint identity")
     identity = {
@@ -856,7 +859,7 @@ def refine_tree(*, tree_path, node_map_path, output_dir, resume=False, compact_o
 
         node_rows, writers = [], {}
         node_order = [plan.root.node_id]
-        by_parent = {step.node_id: (step.left_child, step.right_child) for step in plan.steps}
+        by_parent = {step.node_id: step.child_ids for step in plan.steps}
         for node in node_order:
             node_order.extend(by_parent.get(node, ()))
             package = packages[node]

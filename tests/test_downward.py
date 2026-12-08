@@ -40,6 +40,7 @@ from tree_synteny.io import (
 from tree_synteny.models import EdgeMappingRun, NodeBlock
 from tree_synteny.projection import ProjectionIssue
 from tree_synteny.runner import CheckpointError, RunTreeConfig, run_tree
+from tree_synteny.tree import TraversalStep
 from tree_synteny.utils import accepted_mapping, sha256_file
 
 
@@ -99,7 +100,7 @@ def test_edge_sources_replay_clipped_provenance_and_boundary_images(tmp_path):
     write_projection_issues(
         issue_path, [ProjectionIssue("child", "b", "occ", "1", "child", "p", 20, 40, "target_reuse")],
     )
-    plan = SimpleNamespace(steps=[SimpleNamespace(node_id="parent", left_child="child", right_child="sibling")])
+    plan = SimpleNamespace(steps=[TraversalStep("parent", "parent", "child", "sibling", "child", "sibling")])
     inputs = {"parent": {p.name: CheckpointTable(p, sha256_file(p)) for p in (left, right, issue_path)}}
     edges = _edge_sources(plan, inputs, scratch, block_aware=True)
     for path in (left, issue_path):

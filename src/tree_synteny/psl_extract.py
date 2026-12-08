@@ -277,9 +277,14 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
 
     def extract(self, child_node_id: str, parent_node_id: str, child_hal_genome: str,
                 parent_hal_genome: str, child_blocks: Iterable[NodeBlock], *,
-                local_evidence=None, load_local_evidence=None, detailed_audit=True) -> EdgeExtractionResult:
+                local_evidence=None, load_local_evidence=None, detailed_audit=True,
+                allow_ancestor_path=False) -> EdgeExtractionResult:
         if self.parent_map.get(child_hal_genome) != parent_hal_genome:
-            raise ExtractionError(f"not a direct HAL child-to-parent edge: {child_hal_genome}->{parent_hal_genome}")
+            if not allow_ancestor_path:
+                raise ExtractionError(f"not a direct HAL child-to-parent edge: {child_hal_genome}->{parent_hal_genome}")
+            from .hal import hal_ancestral_path
+
+            hal_ancestral_path(self.parent_map, child_hal_genome, parent_hal_genome)
         if local_evidence is not None and load_local_evidence is not None:
             raise ValueError("Pass local evidence or its loader, not both")
         blocks = tuple(sorted(child_blocks, key=lambda b: (b.chrom, b.start, b.end, b.block_id)))

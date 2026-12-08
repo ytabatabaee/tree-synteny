@@ -306,4 +306,4 @@ def clip_issues(run, index):
         yield lo, hi, frozenset(issue.kind for issue in issues if issue.start < hi and issue.end > lo)
 
 
-PLACEMENT_CONFLICTS = frozenset({"target_reuse", "competing_placement"})
+PLACEMENT_CONFLICTS = frozenset({"target_reuse", "competing_placement", "polytomy_conflict"})

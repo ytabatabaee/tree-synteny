@@ -76,7 +76,7 @@ def task_graph(plan, method):
     sequence_genomes = set()
     for step in plan.steps:
         incoming = []
-        for child in (step.left_child, step.right_child):
+        for child in step.child_ids:
             if child in by_node:
                 task = Task("project", child, (f"reconcile-{child}",))
             else:
@@ -334,6 +334,7 @@ def _save_project(output, identity, description, package, parent, *, compact_out
     extracted = _extract_child_edge(
         extractor, package, package.node_id, parent, package.hal_genome, parent, package.blocks,
         block_aware=True, detailed_audit=not compact_output,
+        allow_ancestor_path=bool(identity.get("soft_polytomies")),
     )
     payload = {name: getattr(extracted, name) for name in
                ("backend", "tool_versions", "commands", "warnings", "edge_statistics")}
@@ -393,6 +394,12 @@ def _terminal(output, task, plan, description, parent):
     work = _attempt(output, task)
     descriptor = extract_terminal(work, description["tools"], description["hal"], leaf, parent,
                                   method, output / "sequences")
+    _import_terminal(path, work, descriptor, plan, identity, leaf, parent)
+
+
+def _import_terminal(path, work, descriptor, plan, identity, leaf, parent):
+    method = identity["science"]["terminal"]
+    parameters = _leaf_parameters(plan, identity, leaf) | {"parent": parent}
     groups, inputs = read_block_source(descriptor, work)
     seeds, occurrences = [], []
     for group in groups:
@@ -440,10 +447,10 @@ def run_task(directory, key):
         if _file_stamp(Path(description["hal"])) != description["hal_stamp"]:
             raise CheckpointError("HAL file changed since workflow preparation")
         tree, node_map = _inputs(output)
-        plan = build_traversal_plan(tree, node_map)
-        parents = {child: step.node_id for step in plan.steps
-                   for child in (step.left_child, step.right_child)}
         identity = description["identity"]
+        soft_polytomies = bool(identity.get("soft_polytomies"))
+        plan = build_traversal_plan(tree, node_map, allow_polytomy=soft_polytomies)
+        parents = {child: step.node_id for step in plan.steps for child in step.child_ids}
         if (plan.tree_sha256, plan.node_map_sha256) != (identity["tree_sha256"], identity["node_map_sha256"]):
             raise CheckpointError("workflow tree or node map changed")
         config = _runtime(description["hal"], identity["science"])
@@ -460,6 +467,11 @@ def run_task(directory, key):
             _save_project(output, identity, description, package, parents[node], compact_output=compact_output)
         elif kind == "reconcile":
             step = next(step for step in plan.steps if step.node_id == node)
+            if len(step.child_ids) > 2:
+                from .polytomy_checkpoint import reconcile_checkpoint
+
+                reconcile_checkpoint(output, step, plan, config, identity)
+                return
             ancestors = {item.node_id for item in plan.steps}
             left, right = (_load_node(output, child, identity, terminal_runs=child not in ancestors)
                            for child in (step.left_child, step.right_child))
@@ -478,7 +490,7 @@ def run_task(directory, key):
             from .final_blocks import export_final_blocks
 
             refine_tree(tree_path=tree, node_map_path=node_map, output_dir=output, resume=True,
-                        compact_output=compact_output)
+                        compact_output=compact_output, allow_polytomy=soft_polytomies)
             _write_tree_statistics(output, plan)
             export_final_blocks(output, plan, identity, identity["science"]["filters"])
         else:

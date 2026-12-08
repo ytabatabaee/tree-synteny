@@ -31,6 +31,22 @@ class TraversalStep:
     left_hal_genome: str
     right_hal_genome: str
 
+    @property
+    def child_ids(self) -> tuple[str, ...]:
+        return self.left_child, self.right_child
+
+
+@dataclass(frozen=True, slots=True)
+class PolytomyStep:
+    node_id: str
+    hal_genome: str
+    child_ids: tuple[str, ...]
+
+
+def incoming_edges(children):
+    labels = ("left", "right") if len(children) == 2 else (f"child_{i}" for i in range(len(children)))
+    return zip(labels, children, strict=True)
+
 
 @dataclass(frozen=True, slots=True)
 class TraversalPlan:
@@ -39,7 +55,7 @@ class TraversalPlan:
     tree_sha256: str
     node_map_sha256: str
     node_to_hal: dict[str, str]
-    steps: tuple[TraversalStep, ...]
+    steps: tuple[TraversalStep | PolytomyStep, ...]
 
 
 class _Parser:
@@ -160,10 +176,12 @@ def build_traversal_plan(
     tree_path: str | Path,
     node_map_path: str | Path,
     hal_parent_map: dict[str, str] | None = None,
+    *,
+    allow_polytomy: bool = False,
 ) -> TraversalPlan:
     tree_text = Path(tree_path).read_text(encoding="utf-8")
     map_text = Path(node_map_path).read_text(encoding="utf-8")
-    root = parse_newick(tree_text)
+    root = parse_newick(tree_text, require_binary=not allow_polytomy)
     node_to_hal = read_node_map(node_map_path)
     all_nodes = {node.node_id for node in _postorder(root)}
     missing = sorted(all_nodes - set(node_to_hal))
@@ -173,24 +191,36 @@ def build_traversal_plan(
     if extra:
         raise TreeError(f"node map contains unknown guide-tree nodes: {', '.join(extra)}")
 
-    steps: list[TraversalStep] = []
+    steps: list[TraversalStep | PolytomyStep] = []
     for node in _postorder(root):
         if node.is_leaf:
             continue
-        left, right = node.children
         node_hal = node_to_hal[node.node_id]
-        left_hal = node_to_hal[left.node_id]
-        right_hal = node_to_hal[right.node_id]
+        children = tuple(child.node_id for child in node.children)
+        if len(children) < 2:
+            raise TreeError(f"guide-tree node {node.node_id!r} has only one child")
+        child_genomes = tuple(node_to_hal[child] for child in children)
         if hal_parent_map is not None:
-            for child_id, child_hal in ((left.node_id, left_hal), (right.node_id, right_hal)):
+            for child_id, child_hal in zip(children, child_genomes, strict=True):
                 found = hal_parent_map.get(child_hal)
+                if found != node_hal and allow_polytomy:
+                    from .hal import HalPreflightError, hal_ancestral_path
+
+                    try:
+                        hal_ancestral_path(hal_parent_map, child_hal, node_hal)
+                    except HalPreflightError as error:
+                        raise TreeError(str(error)) from error
+                    continue
                 if found != node_hal:
                     raise TreeError(
                         "guide-tree/HAL ancestry mismatch: "
                         f"{child_id} maps to HAL genome {child_hal}, parent is {found!r}, "
                         f"expected {node_hal!r}"
                     )
-        steps.append(TraversalStep(node.node_id, node_hal, left.node_id, right.node_id, left_hal, right_hal))
+        if len(children) == 2:
+            steps.append(TraversalStep(node.node_id, node_hal, *children, *child_genomes))
+        else:
+            steps.append(PolytomyStep(node.node_id, node_hal, children))
 
     normalized = normalize_newick(root) + ";"
     return TraversalPlan(

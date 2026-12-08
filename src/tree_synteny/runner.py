@@ -547,7 +547,7 @@ def _init_leaf_packages_from_plan(
 
 def _extract_child_edge(
     extractor, package, child_node, parent_node, child_genome, parent_genome, blocks, *, block_aware=False,
-    detailed_audit=True,
+    detailed_audit=True, allow_ancestor_path=False,
 ):
     if (package.manifest.get("grouped_halsynteny") and package.parent_edge_runs
             and package.manifest.get("parent_node") == parent_node):
@@ -580,7 +580,9 @@ def _extract_child_edge(
 
             return extractor.extract(child_node, parent_node, child_genome, parent_genome, blocks,
                                      load_local_evidence=load_evidence,
-                                     detailed_audit=detailed_audit)
+                                     detailed_audit=detailed_audit, **(
+                                         {"allow_ancestor_path": True} if allow_ancestor_path else {}
+                                     ))
     return extractor.extract(child_node_id=child_node, parent_node_id=parent_node, child_hal_genome=child_genome,
                              parent_hal_genome=parent_genome, child_blocks=blocks)
 

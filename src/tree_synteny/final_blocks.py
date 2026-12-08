@@ -136,7 +136,7 @@ def export_final_blocks(output, plan, identity, filters):
                                       lambda parent, child: coarse_projections(connection, parent, child), filters)
     else:
         edges = {(step.node_id, child): i for i, (step, child) in enumerate(
-            (step, child) for step in plan.steps for child in (step.left_child, step.right_child)
+            (step, child) for step in plan.steps for child in step.child_ids
         )}
         with TemporaryDirectory(prefix="ts-final-", dir=output) as temp:
             directory = Path(temp)

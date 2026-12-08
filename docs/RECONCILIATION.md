@@ -35,6 +35,29 @@ The status values are `unique`, `duplicated`, `ambiguous`, and `unaligned`. The 
 
 For the separate single-ancestor `build` command, use an [alignment-run TSV](../examples/alignment_runs.tsv). Check it with `tree-synteny validate --runs alignment_runs.tsv` before building.
 
+## Soft-polytomy pilot
+
+Use `reconcile-polytomy` to pilot an unresolved node with three or more children. Supply exact block components already mapped to the same retained parent. Supply a header-only TSV for a child with no mappings in the test region.
+
+```sh
+tree-synteny reconcile-polytomy --parent-node P \
+  --child-runs A A-to-P.tsv --child-runs B B-to-P.tsv --child-runs C C-to-P.tsv \
+  --output P-polytomy.json
+```
+
+All children are considered together. A join needs a continuing projection segment and no contradictory child evidence. A missing observation supplies no support. If a child later reappears on an incompatible track within the proposed block, the join is split. Unresolved placements and duplicates retain their coordinates and reasons but do not contribute aligned coverage or support a join. Join support counts child lineages once even when several descendant species are represented.
+
+The JSON reports exact components, eligible aligned union lengths, support per child, and boundary decisions. Block spans can include inherited gaps. `--block-gap-policy bounded` applies the same parent and child gap limits as the binary reconciler.
+
+Use `project-polytomy-child` when the selected components still belong to a saved direct edge. Pass exact rows from `parent_edge_runs.tsv`, or a region-limited copy with the same header. The command checks that the requested parent is an ancestor in the HAL. It invokes `halLiftover` directly to that ancestor, carries each original block and component identity, and records the HAL path and raw PSL. Pass the resulting `parent_runs.tsv` to `reconcile-polytomy`.
+
+```sh
+tree-synteny project-polytomy-child --hal subtree.hal --child-node A --parent-node P \
+  --edge-runs A-selected.tsv --parent-region chr1 100000 600000 --output-dir A-to-P
+```
+
+The pilot uses the existing HAL's coordinates. Tree-wide scheduling and finalization for collapsed trees require work across the rest of the pipeline.
+
 ## Spans and support
 
 Block-aware reconciliation processes each occurrence in source-coordinate order on its source sequence. Sequence changes, inversions, order breaks, and genuine copy transitions can end a projection segment. Changes in raw or inherited mapping status remain fine evidence when the same structural placement continues. Order analysis uses the established copy shared by the structural track when an inherited ambiguity clears the effective copy label. Each witness is recorded on the exact interval with its effective copy label. The coarse groups are carried upward with exact paired coordinates and local evidence. `projection_segments.tsv` records structural spans, and `projection_issues.tsv` records competing placements, target reuse, and order reversals using the original occurrence identities. Fine conflicts remain in `conflicts.tsv` even inside a single coarse block.

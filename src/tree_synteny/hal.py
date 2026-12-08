@@ -108,6 +108,18 @@ def _parse_parent_map(tree_text: str) -> dict[str, str]:
     return parent
 
 
+def hal_ancestral_path(parent_map: dict[str, str], child: str, ancestor: str) -> tuple[str, ...]:
+    """Return the strict upward HAL path, including its endpoints."""
+    path = [child]
+    visited = {child}
+    while (parent := parent_map.get(path[-1])) is not None and parent not in visited:
+        path.append(parent)
+        if parent == ancestor:
+            return tuple(path)
+        visited.add(parent)
+    raise HalPreflightError(f"{ancestor!r} is not a strict HAL ancestor of {child!r}")
+
+
 def _parse_genomes(text: str) -> list[str]:
     genomes: list[str] = []
     for raw in text.replace(",", " ").split():

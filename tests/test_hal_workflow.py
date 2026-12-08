@@ -94,8 +94,8 @@ def test_compact_output_preserves_finalized_blocks_and_reuses_exact_edges(tmp_pa
         return {"format": "psl", "path": str(source)}
 
     def saved_projection(_extractor, _package, child, parent, _child_genome, _parent_genome, blocks,
-                         *, block_aware, detailed_audit):
-        assert block_aware
+                         *, block_aware, detailed_audit, allow_ancestor_path):
+        assert block_aware and not allow_ancestor_path
         rows = tuple(EdgeMappingRun(child, block.block_id, block.block_id, block.chrom,
                                     block.start, block.end, parent, "p", block.start + 10, block.end + 10,
                                     "+", "1", "unique", block.block_id) for block in blocks)

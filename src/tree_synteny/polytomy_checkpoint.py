@@ -1,0 +1,178 @@
+"""Publish a multi-child reconciliation for the standard downward finalizer."""
+
+from __future__ import annotations
+
+import csv
+import json
+from collections import Counter
+from contextlib import ExitStack
+from itertools import pairwise
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import __version__
+from .block_inputs import stable_id
+from .checkpoints import checkpoint_table, read_checkpoint_manifest
+from .io import iter_edge_mapping_runs, write_leaf_occurrences, write_unmapped_edge_evidence
+from .models import NodeBlock, NodeBlockOccurrence, UnmappedEdgeEvidence
+from .polytomy import _groups, _summarize_block, _validated_runs
+from .projection import ProjectionIssue
+from .reconcile import (
+    ParentBlock,
+    ParentGap,
+    ReconcileConfig,
+    ReconciledOccurrence,
+    summarize_local_evidence,
+)
+from .runner import (
+    CHECKPOINT_SCHEMA_VERSION,
+    _can_reuse,
+    _link_or_copy,
+    _parameters,
+    _write_checkpoint_files,
+)
+from .tree import incoming_edges
+from .utils import log_memory_phase
+
+TABLES = {
+    "blocks.tsv": NodeBlock, "local_evidence.tsv": NodeBlock, "node_occurrences.tsv": NodeBlockOccurrence,
+    "parent_blocks.tsv": ParentBlock, "parent_gaps.tsv": ParentGap, "ancestry_links.tsv": ReconciledOccurrence,
+    "projection_issues.tsv": ProjectionIssue,
+}
+
+
+def _open_table(stack, path, row_type):
+    handle = stack.enter_context(path.open("w", newline="", encoding="utf-8"))
+    fields = tuple(row_type.__dataclass_fields__)
+    writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+    writer.writerow(fields)
+    return lambda row: writer.writerow(tuple(getattr(row, field) for field in fields))
+
+
+def _read_edges(output, step, identity, inputs, work):
+    tables, copies = {}, {}
+    for label, child in incoming_edges(step.child_ids):
+        package = output / "nodes" / child
+        manifest, digest = read_checkpoint_manifest(package)
+        if manifest["run_identity"] != identity or digest != inputs[child]:
+            raise ValueError(f"Wrong checkpoint identity for {child}")
+        if manifest.get("kind") == "leaf":
+            if manifest["parent_node"] != step.node_id:
+                raise ValueError(f"Terminal edge for {child} has the wrong ancestor")
+            table = checkpoint_table(package, manifest, "parent_edge_runs.tsv")
+        else:
+            projection = output / "projections" / child
+            metadata, _ = read_checkpoint_manifest(projection)
+            if (metadata["run_identity"] != identity
+                    or metadata["parameters"] != {"child_manifest": digest, "parent": step.node_id}):
+                raise ValueError(f"Projection for {child} has the wrong dependency or ancestor")
+            table = checkpoint_table(projection, metadata, "runs.tsv")
+            with checkpoint_table(projection, metadata, "extraction.json").open_text() as handle:
+                unmapped = json.load(handle)["unmapped"]
+            name = f"{label}_unmapped_edge_evidence.tsv"
+            write_unmapped_edge_evidence(work / name, (UnmappedEdgeEvidence(**row) for row in unmapped))
+            copies[name] = work / name
+        tables[child] = table
+        copies[f"{label}_edge_runs.tsv"] = table.path
+    return tables, copies
+
+
+def _write_block(node, labels, group, index, emit, support):
+    block = _summarize_block(group, labels, node, index)
+    name, chrom, lo, hi = (block[key] for key in ("block_id", "parent_chrom", "start", "end"))
+    local = []
+    for atom in group:
+        count = len(atom.blocks)
+        if count:
+            classification, status = ("shared_consistent" if count > 1 else "single_child"), "unique"
+        else:
+            status = "ambiguous" if atom.conflicts else "unaligned"
+            classification = status
+        row = NodeBlock(name, node, chrom, atom.start, atom.end, classification, status)
+        if local and local[-1].end == row.start and (local[-1].classification, local[-1].mapping_status) == (classification, status):
+            row = NodeBlock(name, node, chrom, local.pop().start, row.end, classification, status)
+        local.append(row)
+    classification, status = summarize_local_evidence(local)
+    for row in local:
+        emit["local_evidence.tsv"](row)
+    emit["blocks.tsv"](NodeBlock(name, node, chrom, lo, hi, classification, status))
+    for first, second in pairwise(group):
+        if first.end < second.start:
+            emit["parent_gaps.tsv"](ParentGap(name, node, chrom, first.end, second.start))
+    represented, copies = set(), set()
+    count = 0
+    for piece in block["components"]:
+        child, source, occ, copy, species, start, end = (piece[key] for key in (
+            "child_node", "child_block_id", "child_occurrence_id", "copy_id", "species", "parent_start", "parent_end",
+        ))
+        source_id = piece["source_block_id"] or source
+        if not piece["eligible"]:
+            if set(piece["exclusion_reasons"]) != {"unaligned"}:
+                emit["projection_issues.tsv"](ProjectionIssue(
+                    child, source_id, occ, copy, species, chrom, start, end, "polytomy_conflict",
+                ))
+            continue
+        occurrence = stable_id("POLYO-", (name, child, source, occ, start, end, piece["start"], piece["end"]))
+        emit["node_occurrences.tsv"](NodeBlockOccurrence(name, node, chrom, start, end, occurrence, copy,
+                                                         "unique", source))
+        emit["ancestry_links.tsv"](ReconciledOccurrence(
+            name, occurrence, species, piece["chrom"], piece["start"], piece["end"], piece["strand"], copy,
+            "unique", node, chrom, start, end, "full" if (start, end) == (lo, hi) else "partial",
+            piece["source_anchor_id"], labels[child], child, source, occ, source_id,
+        ))
+        represented.add(species)
+        copies.add((child, copy))
+        count += 1
+    emit["parent_blocks.tsv"](ParentBlock(name, node, chrom, lo, hi, classification, "", "",
+                                         len(represented), count, len(copies), status, len(group)))
+    support.write(json.dumps({key: value for key, value in block.items() if key != "components"}) + "\n")
+    return classification, hi - lo
+
+
+def reconcile_checkpoint(output, step, plan, config, identity):
+    path = output / "nodes" / step.node_id
+    inputs = {child: read_checkpoint_manifest(output / "nodes" / child)[1] for child in step.child_ids}
+    parameters = _parameters(config, plan, identity)
+    if _can_reuse(path, parameters, inputs, identity):
+        return
+    labels = {child: label for label, child in incoming_edges(step.child_ids)}
+    shared = ReconcileConfig(min_block_length=1, block_aware=True, block_gap_policy=config.block_gap_policy,
+                             max_merge_gap=config.max_merge_gap, max_child_gap=config.max_child_gap)
+    with TemporaryDirectory(prefix=".polytomy-", dir=output) as scratch:
+        work = Path(scratch)
+        tables, copies = _read_edges(output, step, identity, inputs, work)
+        records, warnings = _validated_runs({child: (run.to_parent_mapped_run() for run in iter_edge_mapping_runs(table))
+                                             for child, table in tables.items()}, step.node_id)
+        log_memory_phase("reconciliation", f"{step.node_id}: {len(records):,} exact components across {len(labels)} children")
+        classes, bases, rejections = Counter(), Counter(), Counter()
+        with ExitStack() as stack:
+            emit = {name: _open_table(stack, work / name, row_type) for name, row_type in TABLES.items()}
+            details = stack.enter_context((work / "polytomy_children.jsonl").open("w", encoding="utf-8"))
+            boundaries = stack.enter_context((work / "polytomy_boundaries.jsonl").open("w", encoding="utf-8"))
+
+            def boundary(row):
+                boundaries.write(json.dumps(row) + "\n")
+                if row["decision"] == "split":
+                    rejections[row["reason"]] += 1
+
+            for index, group in enumerate(_groups(records, shared, boundary), 1):
+                classification, length = _write_block(step.node_id, labels, group, index, emit, details)
+                classes[classification] += 1
+                bases[classification] += length
+        del records
+        log_memory_phase("reconciliation", f"{step.node_id}: publishing {sum(classes.values()):,} blocks")
+        summary = {"version": __version__, "blocks": sum(classes.values()), "compact_ancestry": True,
+                   "node_statistics": {"classification_counts": dict(classes), "classification_bp": dict(bases),
+                                       "merge_rejection_counts": dict(rejections)}}
+        (work / "summary.json").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+        copies.update({file.name: file for file in work.iterdir()})
+        copies["final_parent_blocks.tsv"] = work / "parent_blocks.tsv"
+        writers = {name: (lambda dest, source=source: _link_or_copy(source, dest)) for name, source in copies.items()}
+        writers["leaf_occurrences.tsv"] = lambda dest: write_leaf_occurrences(dest, ())
+        _write_checkpoint_files(path, writers, {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION, "version": __version__, "node_id": step.node_id,
+            "hal_genome": step.hal_genome, "children": list(step.child_ids), "run_identity": identity,
+            "tree_sha256": plan.tree_sha256, "node_map_sha256": plan.node_map_sha256,
+            "parameters": parameters, "input_checkpoint_checksums": inputs, "output_mode": "compact",
+            "warnings": warnings[:100], "warning_count": len(warnings), "polytomy": True,
+        })

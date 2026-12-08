@@ -484,10 +484,7 @@ def _missing_rows(edges, blocks_for, unmapped_for):
 
 
 def _unmapped_tables(tables):
-    for side in ("left", "right"):
-        table = tables.get(f"{side}_unmapped_edge_evidence.tsv")
-        if table is not None:
-            yield table
+    return (table for name, table in tables.items() if name.endswith("_unmapped_edge_evidence.tsv"))
 
 
 def family_writers(packages, refinements, edges, node_order, min_length, *, scratch, inputs,
@@ -624,6 +621,7 @@ def _read_indexed_input(root, node, identity):
 
 def _indexed_sources(root, connection, identity):
     from .downward import _StoredEdgeRuns
+    from .tree import incoming_edges
 
     edges = {}
     manifests = {}
@@ -632,7 +630,7 @@ def _indexed_sources(root, connection, identity):
         if parent not in manifests:
             manifests[parent] = _read_indexed_input(root, parent, identity)
         manifest = manifests[parent]
-        side = ("left", "right")[manifest["children"].index(child)]
+        side = {node: label for label, node in incoming_edges(manifest["children"])}[child]
         edges[parent, child] = _StoredEdgeRuns(
             checkpoint_table(directory, manifest, f"{side}_edge_runs.tsv"),
             checkpoint_table(directory, manifest, "projection_issues.tsv"),
@@ -670,13 +668,15 @@ def _export_indexed_evidence(root, finalized, manifest, output, table, child):
         elif table == "unresolved":
             _table(output, _EDGE_FIELDS, _unresolved_rows(edges.values()))
         elif table == "unmapped":
+            from .tree import incoming_edges
+
             def blocks_for(node):
                 directory = root / "nodes" / node
                 upstream = _read_indexed_input(root, node, identity)
                 return iter_node_blocks(checkpoint_table(directory, upstream, "blocks.tsv"))
 
             def unmapped_for(parent):
-                for side in ("left", "right"):
+                for side, _ in incoming_edges(manifests[parent]["children"]):
                     name = f"{side}_unmapped_edge_evidence.tsv"
                     table = checkpoint_table(root / "nodes" / parent, manifests[parent], name, required=False)
                     if table is not None:
