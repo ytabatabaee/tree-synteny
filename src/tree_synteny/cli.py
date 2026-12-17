@@ -440,6 +440,9 @@ def _reconstruct_chromosomes(args):
         gain_rate=args.gain_rate, loss_rate=args.loss_rate, min_posterior=args.min_posterior,
         min_support=args.min_support, min_marker_span=args.min_marker_span,
         max_gap=args.max_gap, default_branch_length=args.default_branch_length,
+        flank_path_joins=args.flank_path_joins, flank_window=args.flank_window,
+        min_flank_bp=args.min_flank_bp, max_flank_gap=args.max_flank_gap,
+        holdout_leaves=tuple(args.holdout_leaf),
     )
     result = reconstruct_chromosomes(args.run_dir, args.output_dir, args.ancestor, tree=args.tree, config=config)
     print(f"wrote {result['fragments']} ancestral chromosome fragments for {args.ancestor} "
@@ -721,6 +724,13 @@ def build_parser() -> argparse.ArgumentParser:
     chromosomes.add_argument("--min-support", type=int, default=2, help="minimum supporting tips (default: 2)")
     chromosomes.add_argument("--min-marker-span", type=int, default=1, help="minimum target block span in bp (default: 1)")
     chromosomes.add_argument("--max-gap", type=int, default=10_000, help="maximum leaf gap in bp (default: 10000)")
+    chromosomes.add_argument("--flank-path-joins", action="store_true",
+                             help="test signed flanks on neighboring ancestral blocks in multiple lineages")
+    chromosomes.add_argument("--flank-window", type=int, default=250, help="size of each end window in bp")
+    chromosomes.add_argument("--min-flank-bp", type=int, default=25, help="minimum exact support per flank in bp")
+    chromosomes.add_argument("--max-flank-gap", type=int, default=100_000, help="maximum flank separation in bp")
+    chromosomes.add_argument("--holdout-leaf", action="append", default=[], metavar="ASSEMBLY",
+                             help="record leaf evidence separately and exclude it from join scoring (repeatable)")
     chromosomes.set_defaults(func=_reconstruct_chromosomes)
 
     evidence = subparsers.add_parser("export-finalized-evidence", help="write one detailed finalization TSV")

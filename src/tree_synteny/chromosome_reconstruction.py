@@ -20,6 +20,7 @@ from .ancestry import finalized_checkpoint
 from .checkpoints import checkpoint_table, read_checkpoint_manifest
 from .exact_evidence import SUPPORT_DATABASE, coarse_projections, has_index, open_index
 from .final_blocks import _legacy_projections, _partition_edges, _table
+from .flank_joins import candidate_pairs, read_masks, score_flank_joins, stage_flank_inputs
 from .runner import _write_checkpoint_files
 from .tree import _leaves, _postorder, normalize_newick, parse_newick
 from .utils import project_interval
@@ -46,6 +47,11 @@ class ReconstructionConfig:
     min_marker_span: int = 1
     max_gap: int = 10_000
     default_branch_length: float | None = None
+    flank_path_joins: bool = False
+    flank_window: int = 250
+    min_flank_bp: int = 25
+    max_flank_gap: int = 100_000
+    holdout_leaves: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not all(isfinite(rate) and rate > 0 for rate in (self.gain_rate, self.loss_rate)):
@@ -60,6 +66,10 @@ class ReconstructionConfig:
             not isfinite(self.default_branch_length) or self.default_branch_length < 0
         ):
             raise ValueError("default branch length must be finite and nonnegative")
+        if not 0 < self.min_flank_bp <= self.flank_window or self.max_flank_gap < 0:
+            raise ValueError("flank support must fit within the window and flank gap must be nonnegative")
+        if len(set(self.holdout_leaves)) != len(self.holdout_leaves):
+            raise ValueError("held-out leaves must be distinct")
 
 
 def _target_tree(root, target, config):
@@ -232,7 +242,7 @@ def _score_joins(evidence, target, children, ingroup, config):
     return result
 
 
-def _choose_joins(scores):
+def _choose_joins(scores, initial_links=None):
     candidates = sorted((join for join, score in scores.items() if score["decision"] == "candidate"),
                         key=lambda join: (-scores[join]["posterior"], join))
     best, tied = {}, set()
@@ -242,7 +252,7 @@ def _choose_joins(scores):
             if end in best and isclose(best[end], posterior, rel_tol=0, abs_tol=1e-12):
                 tied.add(end)
             best.setdefault(end, posterior)
-    links, components = {}, {}
+    links, components = dict(initial_links or {}), {}
 
     def representative(marker):
         while marker in components:
@@ -251,6 +261,11 @@ def _choose_joins(scores):
             marker = components[marker]
         return marker
 
+    for a, b in links.items():
+        if a < b:
+            left, right = representative(a[0]), representative(b[0])
+            if left != right:
+                components[right] = left
     for a, b in candidates:
         score = scores[a, b]
         if a in tied or b in tied:
@@ -309,6 +324,11 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
         raise ValueError("reconstruction tree topology does not match the finalized run")
     nodes, children = _target_tree(guide, ancestor, config)
     ingroup = {leaf.node_id for leaf in _leaves(nodes[ancestor])}
+    leaf_names = {node.node_id for node in _leaves(guide)}
+    if unknown := set(config.holdout_leaves) - leaf_names:
+        raise ValueError(f"held-out taxa must be guide leaves: {sorted(unknown)}")
+    if not ingroup.difference(config.holdout_leaves):
+        raise ValueError("at least one ingroup leaf must remain available for scoring")
     inventory = checkpoint_table(finalized, manifest, "coarse_blocks.tsv")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".chromosome-reconstruction-", dir=output.parent) as temporary:
@@ -318,12 +338,32 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
         markers = _stage_blocks(inventory, ancestor, leaf_files, config.min_marker_span)
         if not markers:
             raise ValueError(f"no finalized coarse blocks meet the marker span at {ancestor}")
+
+        def infer(projections):
+            evidence = _collect_evidence(ancestor, markers, children, leaf_files, projections, config.max_gap)
+            training = {leaf: observations for leaf, observations in evidence.items()
+                        if leaf not in config.holdout_leaves}
+            scores = _score_joins(training, ancestor, children, ingroup, config)
+            direct = _choose_joins(scores)
+            if not config.flank_path_joins:
+                return scores, direct, {}, evidence
+            masks = checkpoint_table(finalized, manifest, "uncertainty_masks.tsv")
+            stage_flank_inputs(inventory, masks, ancestor, leaf_files, scratch)
+            choices, target_families = candidate_pairs(
+                scratch / "ancestor.blocks.tsv", read_masks(scratch / "ancestor.masks.tsv"),
+                markers, direct, config,
+            )
+            paths = {leaf.node_id: node.node_id for node in nodes[ancestor].children for leaf in _leaves(node)}
+            flank = score_flank_joins(
+                ancestor, children, leaf_files, choices, target_families, paths, projections, config,
+            )
+            return scores, _choose_joins(flank, initial_links=direct), flank, evidence
+
         if has_index(finalized):
             database = checkpoint_table(finalized, manifest, SUPPORT_DATABASE)
             database.verify()
             with open_index(database.path) as connection:
-                evidence = _collect_evidence(ancestor, markers, children, leaf_files,
-                                             partial(coarse_projections, connection), config.max_gap)
+                scores, links, flank, evidence = infer(partial(coarse_projections, connection))
         else:
             edges = {(parent.node_id, child.node_id): index for index, (parent, child) in enumerate(
                 (parent, child) for parent in nodes.values() for child in parent.children
@@ -334,14 +374,25 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
             def projections(parent, child):
                 return _legacy_projections(scratch / str(edges[parent, child]))
 
-            evidence = _collect_evidence(ancestor, markers, children, leaf_files, projections, config.max_gap)
-        scores = _score_joins(evidence, ancestor, children, ingroup, config)
-        links = _choose_joins(scores)
+            scores, links, flank, evidence = infer(projections)
         summary = {"ancestor": ancestor, "markers": len(markers), "candidate_joins": len(scores),
                    "accepted_joins": len(links) // 2, "fragments": len(markers) - len(links) // 2,
                    "ingroup_tips": sorted(ingroup), "outgroup_tips": sorted(evidence.keys() - ingroup),
                    "tips_with_observed_joins": sum(bool(neighbors) for _, neighbors in evidence.values()),
                    "join_decisions": dict(Counter(score["decision"] for score in scores.values()))}
+        if config.flank_path_joins:
+            summary["flank_path_decisions"] = dict(Counter(score["decision"] for score in flank.values()))
+        if config.holdout_leaves:
+            summary["holdout_leaves"] = list(config.holdout_leaves)
+            summary["heldout_direct"] = {
+                leaf: dict(Counter(
+                    "supported" if neighbors.get(a) == b else
+                    "discordant" if a in visible and b in visible and (a in neighbors or b in neighbors) else
+                    "unknown"
+                    for (a, b), score in scores.items() if score["decision"] == "accepted"
+                ))
+                for leaf in config.holdout_leaves for visible, neighbors in (evidence[leaf],)
+            }
         fields = ("marker_a", "end_a", "marker_b", "end_b", "posterior", "ingroup_support", "outgroup_support",
                   "present_in", "absent_in", "unknown_count", "decision")
         fragments = ("fragment", "position", "marker", "coarse_family_id", "orientation",
@@ -354,6 +405,18 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
             "fragments.tsv": lambda path: _table(path, fragments, _fragment_rows(markers, links)),
             "summary.json": lambda path: path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n"),
         }
+        if config.flank_path_joins:
+            direct_links = {end: other for a_b, score in scores.items() if score["decision"] == "accepted"
+                            for end, other in (a_b, a_b[::-1])}
+            writers["direct_fragments.tsv"] = lambda path: _table(
+                path, fragments, _fragment_rows(markers, direct_links),
+            )
+            flank_fields = ("marker_a", "end_a", "marker_b", "end_b", "posterior", "ingroup_lineages",
+                            "present_in", "absent_in", "holdout_observations", "decision")
+            writers["flank_joins.tsv"] = lambda path: _table(path, flank_fields, (
+                {"marker_a": a[0], "end_a": a[1], "marker_b": b[0], "end_b": b[1], **score}
+                for (a, b), score in flank.items()
+            ))
         result = scratch / "result"
         _write_checkpoint_files(result, writers, {
             "schema_version": 1, "kind": "ancestral-chromosome-fragments", "ancestor": ancestor,

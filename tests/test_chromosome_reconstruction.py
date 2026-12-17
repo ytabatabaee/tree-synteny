@@ -113,3 +113,14 @@ def test_reconstruct_from_completed_run_with_reverse_leaf_and_outgroup(tmp_path,
     assert sha256_file(checkpoint) == before
     with pytest.raises(SystemExit, match="2"):
         main(arguments)
+
+    opt_in = tmp_path / "flank-fragments"
+    assert main(arguments[:-1] + [str(opt_in), "--flank-path-joins", "--holdout-leaf", "C"]) == 0
+    with (opt_in / "joins.tsv").open() as stream:
+        heldout_join, = csv.DictReader(stream, delimiter="\t")
+    assert heldout_join["present_in"] == "A,B"
+    summary = json.loads((opt_in / "summary.json").read_text())
+    assert summary["heldout_direct"] == {"C": {"supported": 1}}
+    assert summary["flank_path_decisions"] == {}
+    assert (opt_in / "fragments.tsv").read_bytes() == (opt_in / "direct_fragments.tsv").read_bytes()
+    assert sha256_file(checkpoint) == before

@@ -95,6 +95,10 @@ Gain and loss rates use the units of the supplied branch lengths. The defaults o
 
 The command reads saved exact evidence. For detailed checkpoints it scans the edge support TSV and stages only coarse links for families represented at the target. Compact checkpoints use the indexed SQLite evidence.
 
+Enable `--flank-path-joins` to test open ends on neighboring blocks of the same ancestral scaffold. The pass traces covered bases from each flank through the exact mappings and requires collinear evidence from at least two of the target's child lineages. Leaf-only blocks can lie between the flanks within `--max-flank-gap` (100 kb by default). Overlaps, uncertainty masks and intervening families with ancestral placements can interrupt a bridge. Existing direct joins have priority. `direct_fragments.tsv` records the direct order and `flank_joins.tsv` records the proposed bridges and their decisions.
+
+Use `--holdout-leaf ASSEMBLY` to exclude that assembly from both join scores while recording its observations. This holdout applies at chromosome reconstruction. The input alignment and finalized families can include the held-out assembly.
+
 ## Documentation
 
 - [Run from a HAL file with local workers or Slurm](docs/HAL_WORKFLOW.md)
