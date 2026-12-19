@@ -443,6 +443,8 @@ def _reconstruct_chromosomes(args):
         flank_path_joins=args.flank_path_joins, flank_window=args.flank_window,
         min_flank_bp=args.min_flank_bp, max_flank_gap=args.max_flank_gap,
         holdout_leaves=tuple(args.holdout_leaf),
+        intervening_path_joins=args.intervening_path_joins, max_path_blocks=args.max_path_blocks,
+        max_unobserved_path_bp=args.max_unobserved_path_bp,
     )
     result = reconstruct_chromosomes(args.run_dir, args.output_dir, args.ancestor, tree=args.tree, config=config)
     print(f"wrote {result['fragments']} ancestral chromosome fragments for {args.ancestor} "
@@ -731,6 +733,12 @@ def build_parser() -> argparse.ArgumentParser:
     chromosomes.add_argument("--max-flank-gap", type=int, default=100_000, help="maximum flank separation in bp")
     chromosomes.add_argument("--holdout-leaf", action="append", default=[], metavar="ASSEMBLY",
                              help="record leaf evidence separately and exclude it from join scoring (repeatable)")
+    chromosomes.add_argument("--intervening-path-joins", action="store_true",
+                             help="test supported paths through ancestral blocks after flank joins")
+    chromosomes.add_argument("--max-path-blocks", type=int, default=64,
+                             help="maximum blocks in a candidate intervening path")
+    chromosomes.add_argument("--max-unobserved-path-bp", type=int, default=50,
+                             help="maximum unobserved interior sequence per supporting leaf")
     chromosomes.set_defaults(func=_reconstruct_chromosomes)
 
     evidence = subparsers.add_parser("export-finalized-evidence", help="write one detailed finalization TSV")

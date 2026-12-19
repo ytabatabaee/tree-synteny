@@ -21,6 +21,7 @@ from .checkpoints import checkpoint_table, read_checkpoint_manifest
 from .exact_evidence import SUPPORT_DATABASE, coarse_projections, has_index, open_index
 from .final_blocks import _legacy_projections, _partition_edges, _table
 from .flank_joins import candidate_pairs, read_masks, score_flank_joins, stage_flank_inputs
+from .intervening_paths import accept_paths, candidate_paths, occurrences, score_paths
 from .runner import _write_checkpoint_files
 from .tree import _leaves, _postorder, normalize_newick, parse_newick
 from .utils import project_interval
@@ -52,6 +53,9 @@ class ReconstructionConfig:
     min_flank_bp: int = 25
     max_flank_gap: int = 100_000
     holdout_leaves: tuple[str, ...] = ()
+    intervening_path_joins: bool = False
+    max_path_blocks: int = 64
+    max_unobserved_path_bp: int = 50
 
     def __post_init__(self):
         if not all(isfinite(rate) and rate > 0 for rate in (self.gain_rate, self.loss_rate)):
@@ -70,6 +74,8 @@ class ReconstructionConfig:
             raise ValueError("flank support must fit within the window and flank gap must be nonnegative")
         if len(set(self.holdout_leaves)) != len(self.holdout_leaves):
             raise ValueError("held-out leaves must be distinct")
+        if self.max_path_blocks < 3 or self.max_unobserved_path_bp < 0:
+            raise ValueError("intervening paths need at least three blocks and a nonnegative missing-base limit")
 
 
 def _target_tree(root, target, config):
@@ -330,6 +336,7 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
     if not ingroup.difference(config.holdout_leaves):
         raise ValueError("at least one ingroup leaf must remain available for scoring")
     inventory = checkpoint_table(finalized, manifest, "coarse_blocks.tsv")
+    use_flanks = config.flank_path_joins or config.intervening_path_joins
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".chromosome-reconstruction-", dir=output.parent) as temporary:
         scratch = Path(temporary)
@@ -345,8 +352,8 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
                         if leaf not in config.holdout_leaves}
             scores = _score_joins(training, ancestor, children, ingroup, config)
             direct = _choose_joins(scores)
-            if not config.flank_path_joins:
-                return scores, direct, {}, evidence
+            if not use_flanks:
+                return scores, direct, {}, evidence, direct, {}
             masks = checkpoint_table(finalized, manifest, "uncertainty_masks.tsv")
             stage_flank_inputs(inventory, masks, ancestor, leaf_files, scratch)
             choices, target_families = candidate_pairs(
@@ -357,13 +364,23 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
             flank = score_flank_joins(
                 ancestor, children, leaf_files, choices, target_families, paths, projections, config,
             )
-            return scores, _choose_joins(flank, initial_links=direct), flank, evidence
+            flank_links = _choose_joins(flank, initial_links=direct)
+            if not config.intervening_path_joins:
+                return scores, flank_links, flank, evidence, flank_links, {}
+            blocks = occurrences(scratch / "ancestor.blocks.tsv")
+            proposed = candidate_paths(
+                blocks, read_masks(scratch / "ancestor.masks.tsv"), markers, flank_links, config,
+            )
+            scored_paths = score_paths(
+                ancestor, children, leaf_files, proposed, target_families, paths, projections, config,
+            )
+            return scores, accept_paths(scored_paths, flank_links), flank, evidence, flank_links, scored_paths
 
         if has_index(finalized):
             database = checkpoint_table(finalized, manifest, SUPPORT_DATABASE)
             database.verify()
             with open_index(database.path) as connection:
-                scores, links, flank, evidence = infer(partial(coarse_projections, connection))
+                scores, links, flank, evidence, flank_links, scored_paths = infer(partial(coarse_projections, connection))
         else:
             edges = {(parent.node_id, child.node_id): index for index, (parent, child) in enumerate(
                 (parent, child) for parent in nodes.values() for child in parent.children
@@ -374,14 +391,18 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
             def projections(parent, child):
                 return _legacy_projections(scratch / str(edges[parent, child]))
 
-            scores, links, flank, evidence = infer(projections)
+            scores, links, flank, evidence, flank_links, scored_paths = infer(projections)
         summary = {"ancestor": ancestor, "markers": len(markers), "candidate_joins": len(scores),
                    "accepted_joins": len(links) // 2, "fragments": len(markers) - len(links) // 2,
                    "ingroup_tips": sorted(ingroup), "outgroup_tips": sorted(evidence.keys() - ingroup),
                    "tips_with_observed_joins": sum(bool(neighbors) for _, neighbors in evidence.values()),
                    "join_decisions": dict(Counter(score["decision"] for score in scores.values()))}
-        if config.flank_path_joins:
+        if use_flanks:
             summary["flank_path_decisions"] = dict(Counter(score["decision"] for score in flank.values()))
+        if config.intervening_path_joins:
+            summary["intervening_path_decisions"] = dict(Counter(score["decision"] for score in scored_paths.values()))
+            summary["joins_before_intervening_paths"] = len(flank_links) // 2
+            summary["joins_added_by_intervening_paths"] = (len(links) - len(flank_links)) // 2
         if config.holdout_leaves:
             summary["holdout_leaves"] = list(config.holdout_leaves)
             summary["heldout_direct"] = {
@@ -405,7 +426,7 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
             "fragments.tsv": lambda path: _table(path, fragments, _fragment_rows(markers, links)),
             "summary.json": lambda path: path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n"),
         }
-        if config.flank_path_joins:
+        if use_flanks:
             direct_links = {end: other for a_b, score in scores.items() if score["decision"] == "accepted"
                             for end, other in (a_b, a_b[::-1])}
             writers["direct_fragments.tsv"] = lambda path: _table(
@@ -416,6 +437,15 @@ def reconstruct_chromosomes(run_dir, output_dir, ancestor, *, tree=None, config=
             writers["flank_joins.tsv"] = lambda path: _table(path, flank_fields, (
                 {"marker_a": a[0], "end_a": a[1], "marker_b": b[0], "end_b": b[1], **score}
                 for (a, b), score in flank.items()
+            ))
+        if config.intervening_path_joins:
+            writers["flank_fragments.tsv"] = lambda path: _table(
+                path, fragments, _fragment_rows(markers, flank_links),
+            )
+            path_fields = ("blocks", "posterior", "ingroup_lineages", "interior_blocks_observed",
+                           "present_in", "absent_in", "holdout_observations", "decision", "new_joins")
+            writers["intervening_paths.tsv"] = lambda path: _table(path, path_fields, (
+                {"blocks": ",".join(blocks), **score} for blocks, score in scored_paths.items()
             ))
         result = scratch / "result"
         _write_checkpoint_files(result, writers, {

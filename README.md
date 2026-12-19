@@ -99,6 +99,8 @@ Enable `--flank-path-joins` to test open ends on neighboring blocks of the same 
 
 Use `--holdout-leaf ASSEMBLY` to exclude that assembly from both join scores while recording its observations. This holdout applies at chromosome reconstruction. The input alignment and finalized families can include the held-out assembly.
 
+Enable `--intervening-path-joins` to run the flank pass and then test longer paths on each ancestral sequence. The additional pass tests bounded runs of existing blocks between open ends. Supporting leaves must preserve the order, orientation, and family of each observed interior block. Short unobserved intervals can contribute unknown evidence in one leaf, within 5% of the interior span and `--max-unobserved-path-bp`. Every intervening block still requires an observation in the supporting ingroup, and the path needs support from two child lineages. Existing joins, uncertainty masks, competing copies, and cycles constrain acceptance. `--max-path-blocks` bounds the search, and the flank gap limit applies to both the ancestral interval and the mapped leaf interval. The phase writes `flank_fragments.tsv` for the previous pass and `intervening_paths.tsv` for the tested paths.
+
 ## Documentation
 
 - [Run from a HAL file with local workers or Slurm](docs/HAL_WORKFLOW.md)

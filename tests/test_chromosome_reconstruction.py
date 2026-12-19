@@ -124,3 +124,10 @@ def test_reconstruct_from_completed_run_with_reverse_leaf_and_outgroup(tmp_path,
     assert summary["flank_path_decisions"] == {}
     assert (opt_in / "fragments.tsv").read_bytes() == (opt_in / "direct_fragments.tsv").read_bytes()
     assert sha256_file(checkpoint) == before
+
+    extra_pass = tmp_path / "intervening-fragments"
+    assert main(arguments[:-1] + [str(extra_pass), "--intervening-path-joins", "--holdout-leaf", "C"]) == 0
+    assert (extra_pass / "flank_fragments.tsv").read_bytes() == (opt_in / "fragments.tsv").read_bytes()
+    assert (extra_pass / "fragments.tsv").read_bytes() == (opt_in / "fragments.tsv").read_bytes()
+    assert (extra_pass / "intervening_paths.tsv").is_file()
+    assert sha256_file(checkpoint) == before

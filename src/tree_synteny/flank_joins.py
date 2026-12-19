@@ -113,6 +113,10 @@ def coherent_slices(slices, minimum):
 
 
 def project_flanks(positions, rows, forward, minimum):
+    return project_flank_evidence(positions, rows, forward, minimum)[0]
+
+
+def project_flank_evidence(positions, rows, forward, minimum):
     hits = defaultdict(lambda: defaultdict(list))
     for parent, child, p0, p1, q0, q1, strand in rows:
         source, destination, lo, hi, target = (
@@ -132,12 +136,18 @@ def project_flanks(positions, rows, forward, minimum):
                         Slice(source_start, mapped_start, mapped_end, piece.reverse ^ (strand == "-"))
                     )
     projected = defaultdict(dict)
+    ambiguous = set()
     for endpoint, destinations in hits.items():
-        if len(destinations) == 1:
-            destination, slices = next(iter(destinations.items()))
-            if slices := coherent_slices(slices, minimum):
-                projected[destination][endpoint] = slices
-    return projected
+        if len(destinations) != 1:
+            ambiguous.add(endpoint)
+            continue
+        destination, slices = next(iter(destinations.items()))
+        ordered = coherent_slices(slices, 1)
+        if not ordered:
+            ambiguous.add(endpoint)
+        elif sum(piece.end - piece.start for piece in ordered) >= minimum:
+            projected[destination][endpoint] = ordered
+    return projected, ambiguous
 
 
 def leaf_observations(path, masks, projected, choices, target_families, maximum):
