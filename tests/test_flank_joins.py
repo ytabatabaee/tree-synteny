@@ -1,8 +1,13 @@
 
 from tree_synteny.adjacency_likelihood import transition_probabilities
 from tree_synteny.chromosome_reconstruction import ReconstructionConfig, _choose_joins
-from tree_synteny.flank_joins import Slice, candidate_pairs, leaf_observations, project_flanks, score_flank_joins
-
+from tree_synteny.flank_joins import (
+    Slice,
+    candidate_pairs,
+    leaf_observations,
+    project_flanks,
+    score_flank_joins,
+)
 
 JOIN = (("a", "R"), ("b", "L"))
 CHOICES = {JOIN: ((0, 100), (120, 220))}
