@@ -98,7 +98,7 @@ def _lock(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        yield lock.fileno()
 
 
 def _read_json(path):
@@ -379,7 +379,7 @@ def _sequence(output, task, description):
     _write_checkpoint_files(path, writers, _manifest_parameters(identity, parameters))
 
 
-def _terminal(output, task, plan, description, parent):
+def _terminal(output, task, plan, description, parent, *, compact_output=False, lock_fd=None):
     leaf = task.node
     identity = description["identity"]
     path = output / "nodes" / leaf
@@ -387,17 +387,26 @@ def _terminal(output, task, plan, description, parent):
     if _can_reuse(path, parameters, {}, identity):
         return
     method = identity["science"]["terminal"]
-    if method["method"] == "chain-net":
+    chain_net = method["method"] == "chain-net"
+    if chain_net:
         for genome in (leaf, parent):
             if not _can_reuse(output / "sequences" / genome, {"genome": genome}, {}, identity):
                 raise CheckpointError(f"incomplete sequence cache: {genome}")
-    work = _attempt(output, task)
+        work = output / "work" / task.key / "chain-net"
+        work.mkdir(parents=True, exist_ok=True)
+    else:
+        work = _attempt(output, task)
+    # A running native tool also keeps the lock if its Python worker is killed.
     descriptor = extract_terminal(work, description["tools"], description["hal"], leaf, parent,
-                                  method, output / "sequences")
-    _import_terminal(path, work, descriptor, plan, identity, leaf, parent)
+                                  method, output / "sequences", lock_fd=lock_fd)
+    _import_terminal(path, work, descriptor, plan, identity, leaf, parent,
+                     compact_output=compact_output and chain_net)
+    if chain_net:
+        for name in ("positive-target.psl", "unsorted.chain"):
+            (work / name).unlink(missing_ok=True)
 
 
-def _import_terminal(path, work, descriptor, plan, identity, leaf, parent):
+def _import_terminal(path, work, descriptor, plan, identity, leaf, parent, *, compact_output=False):
     method = identity["science"]["terminal"]
     parameters = _leaf_parameters(plan, identity, leaf) | {"parent": parent}
     groups, inputs = read_block_source(descriptor, work)
@@ -427,13 +436,19 @@ def _import_terminal(path, work, descriptor, plan, identity, leaf, parent):
         "source_files": {file.name: sha256_file(file) for file in inputs},
         "commands": [json.loads(line) for line in (work / "commands.jsonl").read_text().splitlines()],
     }
+    started = perf_counter()
     _write_checkpoint_files(path, {
-        "blocks.tsv": lambda dest: write_node_blocks(dest, seeds),
-        "node_occurrences.tsv": lambda dest: write_node_occurrences(dest, occurrences),
-        "leaf_occurrences.tsv": lambda dest: write_leaf_occurrences(dest, descendant_rows()),
-        "parent_edge_runs.tsv": lambda dest: write_edge_mapping_runs(dest, block_runs(groups, leaf, parent)),
+        "blocks.tsv": lambda dest: write_node_blocks(dest, seeds, checksum=True),
+        "node_occurrences.tsv": lambda dest: write_node_occurrences(dest, occurrences, checksum=True),
+        "leaf_occurrences.tsv": lambda dest: write_leaf_occurrences(
+            dest, descendant_rows(), checksum=True,
+        ),
+        "parent_edge_runs.tsv": lambda dest: write_edge_mapping_runs(
+            dest, block_runs(groups, leaf, parent), checksum=True, compact=compact_output,
+        ),
         "summary.json": lambda dest: _write_json_atomic(dest, {"blocks": len(seeds)}),
     }, manifest)
+    log_memory_phase("terminal", f"published {leaf} checkpoint", started=started)
 
 
 def run_task(directory, key):
@@ -443,7 +458,7 @@ def run_task(directory, key):
                        if item["key"] == key), (None, None))
     if kind is None:
         raise ValueError(f"unknown workflow task: {key}")
-    with _lock(output / ".locks" / f"{key}.lock"):
+    with _lock(output / ".locks" / f"{key}.lock") as lock_fd:
         if _file_stamp(Path(description["hal"])) != description["hal_stamp"]:
             raise CheckpointError("HAL file changed since workflow preparation")
         tree, node_map = _inputs(output)
@@ -458,7 +473,8 @@ def run_task(directory, key):
         if kind == "sequence":
             _sequence(output, Task(kind, node), description)
         elif kind == "terminal":
-            _terminal(output, Task(kind, node), plan, description, parents[node])
+            _terminal(output, Task(kind, node), plan, description, parents[node],
+                      compact_output=compact_output, lock_fd=lock_fd)
         elif kind == "project":
             log_memory_phase("projection", f"validating saved input for {node}")
             started = perf_counter()

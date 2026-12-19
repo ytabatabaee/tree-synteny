@@ -156,6 +156,9 @@ EDGE_MAPPING_FIELDS = EDGE_MAPPING_CORE_FIELDS + (
     "projection_copy_id",
 )
 
+_COMMAND_RLE_FIELD = "command_rle"
+_COMMAND_INDEX = EDGE_MAPPING_FIELDS.index("command")
+
 UNMAPPED_EDGE_FIELDS = (
     "child_node",
     "parent_node",
@@ -375,11 +378,27 @@ def iter_edge_mapping_runs(path: str | Path | CheckpointTable) -> Iterable[EdgeM
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
             raise ValueError("input has no header")
-        missing = sorted(set(EDGE_MAPPING_CORE_FIELDS) - set(reader.fieldnames))
+        fields = set(reader.fieldnames)
+        compact = _COMMAND_RLE_FIELD in fields
+        if compact:
+            if "command" in fields:
+                raise ValueError("edge mapping input has both command encodings")
+            fields.add("command")
+        missing = sorted(set(EDGE_MAPPING_CORE_FIELDS) - fields)
         if missing:
             raise ValueError(f"missing required columns: {', '.join(missing)}")
+        previous_command = None
         for line_number, row in enumerate(reader, start=2):
             try:
+                if compact:
+                    value = row[_COMMAND_RLE_FIELD]
+                    if value and value.startswith("="):
+                        previous_command = intern(value[1:])
+                    elif value != "" or previous_command is None:
+                        raise ValueError("invalid compact command")
+                    command = previous_command
+                else:
+                    command = intern(row["command"])
                 yield EdgeMappingRun(
                     intern(row["child_node"]),
                     row["child_block_id"],
@@ -396,7 +415,7 @@ def iter_edge_mapping_runs(path: str | Path | CheckpointTable) -> Iterable[EdgeM
                     intern(row["status"]),
                     row["source_anchor_id"],
                     intern(row["tool"]),
-                    intern(row["command"]),
+                    command,
                     row.get("hypothesis_id", ""),
                     row.get("query_strand", ""),
                     row.get("target_strand_explicit", ""),
@@ -496,6 +515,11 @@ def validate_parent_runs(
 
 
 def _write_dataclasses(path: str | Path, records: Iterable[object], fields: list[str], *, checksum=False):
+    rows = (tuple(getattr(record, field) for field in fields) for record in records)
+    return _write_tsv_rows(path, fields, rows, checksum=checksum)
+
+
+def _write_tsv_rows(path, fields, rows, *, checksum):
     with ExitStack() as stack:
         if checksum:
             handle, digest = stack.enter_context(hashed_text_writer(path))
@@ -503,7 +527,7 @@ def _write_dataclasses(path: str | Path, records: Iterable[object], fields: list
             handle = stack.enter_context(Path(path).open("w", newline="", encoding="utf-8"))
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(fields)
-        writer.writerows(tuple(getattr(record, field) for field in fields) for record in records)
+        writer.writerows(rows)
     return WrittenDigest(digest.hexdigest()) if checksum else None
 
 
@@ -607,8 +631,24 @@ def write_leaf_occurrences(path: str | Path, records: Iterable[LeafOccurrence], 
     return _write_dataclasses(path, records, list(LEAF_OCCURRENCE_FIELDS), checksum=checksum)
 
 
-def write_edge_mapping_runs(path: str | Path, records: Iterable[EdgeMappingRun], *, checksum=False):
-    return _write_dataclasses(path, records, list(EDGE_MAPPING_FIELDS), checksum=checksum)
+def write_edge_mapping_runs(path: str | Path, records: Iterable[EdgeMappingRun], *,
+                            checksum=False, compact=False):
+    fields = list(EDGE_MAPPING_FIELDS)
+    if not compact:
+        return _write_dataclasses(path, records, fields, checksum=checksum)
+
+    def rows():
+        previous = None
+        for record in records:
+            values = [getattr(record, field) for field in EDGE_MAPPING_FIELDS]
+            # A blank cell repeats the last command. "=" starts an explicit value,
+            # including an empty command, with no ambiguity about its contents.
+            values[_COMMAND_INDEX] = "" if record.command == previous else "=" + record.command
+            previous = record.command
+            yield values
+
+    fields[_COMMAND_INDEX] = _COMMAND_RLE_FIELD
+    return _write_tsv_rows(path, fields, rows(), checksum=checksum)
 
 
 def write_parent_runs(path: str | Path, records: Iterable[ParentMappedRun]) -> None:

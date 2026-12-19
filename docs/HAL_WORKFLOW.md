@@ -41,6 +41,10 @@ Set `TREE_SYNTENY_MEMORY_LOG=1` in the worker environment to record peak residen
 
 After failed jobs have ended, use `--resume` with the same HAL, scientific settings, and output mode. Completed checkpoints are reused after validation. You can change execution settings on resume. Use a fresh output directory when changing the terminal method, reconciliation, filters, or output mode.
 
+ChainNet terminals also save a completion record for each successful external command under `work/terminal-*/chain-net/`. A retry verifies the saved files and resumes from the first unfinished or invalid stage. The record stores the inputs, command, elapsed time, and output checksums. Older attempts without these records start a new stage cache.
+
+Compact output stores repeated ChainNet provenance once per consecutive group in terminal edge tables. TreeSynteny readers expand those values when reading the tables and continue to accept full TSVs from older runs.
+
 ## Terminal algorithms and filters
 
 `terminal.method` defaults to `halsynteny`. The workflow uses the installed halSynteny defaults unless you supply `min_block_size` or `max_anchor_distance`. To choose ChainNet, set `terminal.method` to `chain-net`. The bundled environment provides the tools for both methods. Use the following settings to override the native chain and net defaults.
