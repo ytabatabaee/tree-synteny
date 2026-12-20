@@ -6,13 +6,22 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from itertools import accumulate, groupby, pairwise
+from heapq import heappop, heappush
+from itertools import accumulate, chain, groupby, pairwise
+from math import inf
 from operator import attrgetter
 
-from .io import validate_parent_runs
+from .io import parent_overlap_warning, validate_parent_runs
 from .models import ParentMappedRun
-from .projection import analyze_projections, clip_issues, index_issues, union_intervals
+from .projection import (
+    analyze_projections,
+    clip_issues,
+    index_issues,
+    source_occurrence,
+    union_intervals,
+)
 from .reconcile import ReconcileConfig
+from .reconcile_spill import SortedRuns
 from .utils import accepted_mapping, effective_status, log_memory_phase, project_interval
 
 
@@ -42,7 +51,7 @@ def _placement_key(row, child_chrom, copy_id, hypothesis):
             row.strand, copy_id, hypothesis)
 
 
-def _projection_evidence(records, config):
+def _projection_evidence(records, config, *, segment_prefix=""):
     segments, issues = analyze_projections(records, config)
     by_placement = defaultdict(list)
     for segment in segments:
@@ -75,7 +84,8 @@ def _projection_evidence(records, config):
             matches = [""]
         for start, end, local_issues in clip_issues(run, issue_index):
             reasons = base if status == "unaligned" else base | local_issues
-            yield _Evidence(run, start, end, matches[0], tuple(sorted(reasons)))
+            segment = segment_prefix + matches[0] if matches[0] else ""
+            yield _Evidence(run, start, end, segment, tuple(sorted(reasons)))
 
 
 def _make_atom(chrom, start, end, items):
@@ -114,6 +124,30 @@ def _atoms(observations):
             active.update(starts.get(start, ()))
             if active:
                 yield _make_atom(chrom, start, end, active)
+
+
+def _sorted_atoms(observations):
+    """Sweep by clipped parent start while retaining only the active evidence."""
+    for chrom, items in groupby(observations, key=lambda item: item.run.parent_chrom):
+        active, ends = {}, []
+        serial = 0
+        start = 0
+        for position, arrivals in chain(groupby(items, key=attrgetter("start")), ((inf, ()),)):
+            while ends and ends[0][0] <= position:
+                stop = ends[0][0]
+                if start < stop:
+                    yield _make_atom(chrom, start, stop, active.values())
+                while ends and ends[0][0] == stop:
+                    _, index = heappop(ends)
+                    del active[index]
+                start = stop
+            if active and start < position:
+                yield _make_atom(chrom, start, position, active.values())
+            for item in arrivals:
+                active[serial] = item
+                heappush(ends, (item.end, serial))
+                serial += 1
+            start = position
 
 
 def _join(previous, current, block_history, track_history):
@@ -208,9 +242,13 @@ def _validated_runs(child_runs, parent_node):
 
 
 def _groups(records, config, boundary):
+    yield from _group_atoms(_atoms(_projection_evidence(records, config)), boundary)
+
+
+def _group_atoms(atoms, boundary):
     group = []
     block_history, track_history = {}, {}
-    for current in _atoms(_projection_evidence(records, config)):
+    for current in atoms:
         decision = None
         if group and group[-1].chrom == current.chrom:
             decision = _join(group[-1], current, block_history, track_history)
@@ -225,6 +263,59 @@ def _groups(records, config, boundary):
         track_history.update(current.tracks)
     if group:
         yield group
+
+
+def _source_key(run):
+    return source_occurrence(run), run.record_id
+
+
+def _parent_key(item):
+    run = item.run
+    return run.parent_chrom, item.start, run.child_node, run.parent_end, run.copy_id, run.record_id
+
+
+def _note_overlaps(evidence, warnings):
+    previous = {}
+    for item in evidence:
+        run = item.run
+        # The first clipped piece starts where the original run does. These
+        # pieces preserve the per-child order used by validate_parent_runs.
+        if item.start == run.parent_start:
+            before = previous.get(run.child_node)
+            if before is not None and (warning := parent_overlap_warning(before, run)):
+                warnings.add((run.child_node, warning))
+            previous[run.child_node] = run
+        yield item
+
+
+def _spilled_groups(child_runs, parent_node, config, boundary, scratch):
+    origins = SortedRuns(scratch / "origins", _source_key)
+    for child, records in sorted(child_runs.items()):
+        count = 0
+        for run in records:
+            if run.child_node != child or run.species != child or run.parent_node != parent_node:
+                raise ValueError(f"invalid workflow edge record for {child!r} to {parent_node!r}")
+            origins.add(run)
+            count += 1
+        log_memory_phase("reconciliation", f"{parent_node}: staged {count:,} runs from {child}")
+
+    evidence = SortedRuns(scratch / "parent", _parent_key)
+    count = 0
+    for index, (origin, records) in enumerate(groupby(origins.rows(), key=source_occurrence)):
+        # The sort keeps the entire original occurrence together, including
+        # placements on other parent sequences and unresolved copy tracks.
+        runs = list(records)
+        if any(a.record_id == b.record_id for a, b in pairwise(runs)):
+            raise ValueError(f"child {origin[0]!r}: duplicate record identities")
+        for item in _projection_evidence(runs, config, segment_prefix=f"{index}:"):
+            evidence.add(item)
+            count += 1
+    log_memory_phase("reconciliation", f"{parent_node}: staged {count:,} clipped mapping components")
+
+    warnings = SortedRuns(scratch / "warnings", None)
+    observations = _note_overlaps(evidence.rows(), warnings)
+    groups = _group_atoms(_sorted_atoms(observations), boundary)
+    return groups, (warning for (_, warning), _ in groupby(warnings.rows()))
 
 
 def reconcile_polytomy(

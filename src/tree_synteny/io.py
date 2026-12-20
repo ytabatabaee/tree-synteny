@@ -496,28 +496,25 @@ def validate_parent_runs(
         ),
     )
     for previous, current in pairwise(ordered):
-        same_track = (
-            previous.child_node,
-            previous.species,
-            previous.parent_chrom,
-            previous.copy_id,
-        ) == (
-            current.child_node,
-            current.species,
-            current.parent_chrom,
-            current.copy_id,
-        )
-        if (
-            same_track
-            and current.parent_start < previous.parent_end
-            and "duplicated" not in {previous.status, current.status}
-            and previous.child_occurrence_id != current.child_occurrence_id
-        ):
-            warnings.append(
-                "overlapping parent mappings imply possible unmarked duplication: "
-                f"{previous.source_anchor_id}, {current.source_anchor_id}"
-            )
+        if warning := parent_overlap_warning(previous, current):
+            warnings.append(warning)
     return errors, sorted(set(warnings))
+
+
+def parent_overlap_warning(previous, current):
+    if (
+        previous.child_node == current.child_node
+        and previous.species == current.species
+        and previous.parent_chrom == current.parent_chrom
+        and previous.copy_id == current.copy_id
+        and current.parent_start < previous.parent_end
+        and previous.status != "duplicated"
+        and current.status != "duplicated"
+        and previous.child_occurrence_id != current.child_occurrence_id
+    ):
+        return ("overlapping parent mappings imply possible unmarked duplication: "
+                f"{previous.source_anchor_id}, {current.source_anchor_id}")
+    return None
 
 
 def _write_dataclasses(path: str | Path, records: Iterable[object], fields: list[str], *, checksum=False):

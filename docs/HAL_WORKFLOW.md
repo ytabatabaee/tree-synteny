@@ -85,3 +85,5 @@ tree-synteny compress-mappings RUN_DIRECTORY --apply
 ```
 
 Run `--apply` while the selected workflows are idle and their consumers use compression-aware TreeSynteny code. The command verifies the compressed data before replacing the plain edge tables, preserves their logical checksums and manifests, and skips files with hard links outside the selected directories. Supplying multiple idle run directories allows the command to compress their shared tables together. Use `export-finalized-evidence` to obtain ordinary TSVs for external analysis.
+
+For large multi-child nodes, set `TREE_SYNTENY_POLYTOMY_BACKEND=spill` in the reconciliation worker environment. The disk-backed mode groups all placements of each original occurrence before comparing overlaps in ancestor coordinates. It uses temporary disk space in the workflow directory and retains the same published checkpoint tables.

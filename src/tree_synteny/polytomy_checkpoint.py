@@ -7,6 +7,7 @@ import json
 from collections import Counter
 from contextlib import ExitStack
 from itertools import pairwise
+from os import environ
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,7 +16,7 @@ from .block_inputs import stable_id
 from .checkpoints import checkpoint_table, read_checkpoint_manifest
 from .io import iter_edge_mapping_runs, write_leaf_occurrences, write_unmapped_edge_evidence
 from .models import NodeBlock, NodeBlockOccurrence, UnmappedEdgeEvidence
-from .polytomy import _groups, _summarize_block, _validated_runs
+from .polytomy import _groups, _spilled_groups, _summarize_block, _validated_runs
 from .projection import ProjectionIssue
 from .reconcile import (
     ParentBlock,
@@ -141,9 +142,9 @@ def reconcile_checkpoint(output, step, plan, config, identity):
     with TemporaryDirectory(prefix=".polytomy-", dir=output) as scratch:
         work = Path(scratch)
         tables, copies = _read_edges(output, step, identity, inputs, work)
-        records, warnings = _validated_runs({child: (run.to_parent_mapped_run() for run in iter_edge_mapping_runs(table))
-                                             for child, table in tables.items()}, step.node_id)
-        log_memory_phase("reconciliation", f"{step.node_id}: {len(records):,} exact components across {len(labels)} children")
+        child_runs = {child: (run.to_parent_mapped_run() for run in iter_edge_mapping_runs(table))
+                      for child, table in tables.items()}
+        backend = environ.get("TREE_SYNTENY_POLYTOMY_BACKEND", "memory")
         classes, bases, rejections = Counter(), Counter(), Counter()
         with ExitStack() as stack:
             emit = {name: _open_table(stack, work / name, row_type) for name, row_type in TABLES.items()}
@@ -155,17 +156,31 @@ def reconcile_checkpoint(output, step, plan, config, identity):
                 if row["decision"] == "split":
                     rejections[row["reason"]] += 1
 
-            for index, group in enumerate(_groups(records, shared, boundary), 1):
+            if backend == "spill":
+                groups, warnings = _spilled_groups(child_runs, step.node_id, shared, boundary, work)
+            elif backend == "memory":
+                records, warnings = _validated_runs(child_runs, step.node_id)
+                log_memory_phase("reconciliation",
+                                 f"{step.node_id}: {len(records):,} exact components across {len(labels)} children")
+                groups = _groups(records, shared, boundary)
+                del records
+            else:
+                raise ValueError(f"unknown polytomy reconciliation backend: {backend!r}")
+            for index, group in enumerate(groups, 1):
                 classification, length = _write_block(step.node_id, labels, group, index, emit, details)
                 classes[classification] += 1
                 bases[classification] += length
-        del records
+        sample_warnings = []
+        warning_count = 0
+        for warning_count, warning in enumerate(warnings, 1):
+            if warning_count <= 100:
+                sample_warnings.append(warning)
         log_memory_phase("reconciliation", f"{step.node_id}: publishing {sum(classes.values()):,} blocks")
         summary = {"version": __version__, "blocks": sum(classes.values()), "compact_ancestry": True,
                    "node_statistics": {"classification_counts": dict(classes), "classification_bp": dict(bases),
                                        "merge_rejection_counts": dict(rejections)}}
         (work / "summary.json").write_text(json.dumps(summary) + "\n", encoding="utf-8")
-        copies.update({file.name: file for file in work.iterdir()})
+        copies.update({file.name: file for file in work.iterdir() if file.is_file()})
         copies["final_parent_blocks.tsv"] = work / "parent_blocks.tsv"
         writers = {name: (lambda dest, source=source: _link_edge_table(source, dest)) for name, source in copies.items()}
         writers["leaf_occurrences.tsv"] = lambda dest: write_leaf_occurrences(dest, ())
@@ -174,5 +189,5 @@ def reconcile_checkpoint(output, step, plan, config, identity):
             "hal_genome": step.hal_genome, "children": list(step.child_ids), "run_identity": identity,
             "tree_sha256": plan.tree_sha256, "node_map_sha256": plan.node_map_sha256,
             "parameters": parameters, "input_checkpoint_checksums": inputs, "output_mode": "compact",
-            "warnings": warnings[:100], "warning_count": len(warnings), "polytomy": True,
+            "warnings": sample_warnings, "warning_count": warning_count, "polytomy": True,
         })
