@@ -18,6 +18,7 @@ from tempfile import mkdtemp
 from time import perf_counter
 
 from .block_inputs import block_runs, read_block_source
+from .checkpoints import checkpoint_output_path, compressed_path
 from .extract import EdgeExtractionResult
 from .hal import _run_hal_stats
 from .io import (
@@ -284,7 +285,7 @@ def _outgoing(output, package, parent, *, load_runs=True):
             raise CheckpointError(f"terminal mapping targets a different parent: {package.node_id}")
         return (EdgeExtractionResult(package.parent_edge_runs, (), method, {},
                                      tuple(map(tuple, manifest["commands"]))),
-                package.path / "parent_edge_runs.tsv")
+                checkpoint_output_path(package.path, "parent_edge_runs.tsv"))
     path = output / "projections" / package.node_id
     if not (path / "COMPLETE").is_file():
         raise CheckpointError(f"incomplete projection checkpoint: {path}")
@@ -298,7 +299,7 @@ def _outgoing(output, package, parent, *, load_runs=True):
     block_states = payload.pop("block_states")
     if block_states is not None:
         block_states = tuple(EdgeBlockState(**row) for row in block_states)
-    source = path / "runs.tsv"
+    source = checkpoint_output_path(path, "runs.tsv")
     return EdgeExtractionResult(
         tuple(iter_edge_mapping_runs(source)) if load_runs else (), unmapped,
         payload["backend"], payload["tool_versions"], tuple(map(tuple, payload["commands"])),
@@ -344,7 +345,7 @@ def _save_project(output, identity, description, package, parent, *, compact_out
     writers = {name: (lambda dest, value=value: dest.write_text(value))
                for name, value in extracted.artifacts}
     writers.update({
-        "runs.tsv": lambda dest: write_edge_mapping_runs(dest, extracted.runs),
+        "runs.tsv": lambda dest: _write_workflow_edge(dest, extracted.runs, compact_output),
         "extraction.json": lambda dest: _write_json_atomic(dest, payload),
     })
     manifest = _manifest_parameters(identity, parameters)
@@ -358,6 +359,11 @@ def _save_project(output, identity, description, package, parent, *, compact_out
 
 def _manifest_parameters(identity, parameters):
     return {"schema_version": CHECKPOINT_SCHEMA_VERSION, "parameters": parameters, "run_identity": identity}
+
+
+def _write_workflow_edge(dest, runs, compact):
+    return write_edge_mapping_runs(compressed_path(dest) if compact else dest, runs,
+                                   checksum=True, compact=compact)
 
 
 def _attempt(output, task):
@@ -400,7 +406,7 @@ def _terminal(output, task, plan, description, parent, *, compact_output=False, 
     descriptor = extract_terminal(work, description["tools"], description["hal"], leaf, parent,
                                   method, output / "sequences", lock_fd=lock_fd)
     _import_terminal(path, work, descriptor, plan, identity, leaf, parent,
-                     compact_output=compact_output and chain_net)
+                     compact_output=compact_output)
     if chain_net:
         for name in ("positive-target.psl", "unsorted.chain"):
             (work / name).unlink(missing_ok=True)
@@ -443,8 +449,8 @@ def _import_terminal(path, work, descriptor, plan, identity, leaf, parent, *, co
         "leaf_occurrences.tsv": lambda dest: write_leaf_occurrences(
             dest, descendant_rows(), checksum=True,
         ),
-        "parent_edge_runs.tsv": lambda dest: write_edge_mapping_runs(
-            dest, block_runs(groups, leaf, parent), checksum=True, compact=compact_output,
+        "parent_edge_runs.tsv": lambda dest: _write_workflow_edge(
+            dest, block_runs(groups, leaf, parent), compact_output,
         ),
         "summary.json": lambda dest: _write_json_atomic(dest, {"blocks": len(seeds)}),
     }, manifest)

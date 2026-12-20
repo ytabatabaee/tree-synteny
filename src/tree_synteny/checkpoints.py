@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from gzip import GzipFile
+from gzip import open as gzip_open
 from hashlib import sha256
 from io import BufferedReader, RawIOBase, TextIOWrapper
 from os import fstat
@@ -59,7 +61,12 @@ class CheckpointTable:
 
     def verify(self):
         """Verify a required input on resume when its rows will not be read."""
-        self._compare(sha256_file(self.path))
+        if self.path.suffix == ".gz":
+            with self.open_binary() as stream:
+                while stream.read(1024 * 1024):
+                    pass
+        else:
+            self._compare(sha256_file(self.path))
 
     def _compare(self, checksum):
         if checksum != self.checksum:
@@ -74,30 +81,62 @@ class CheckpointTable:
     @contextmanager
     def _open_checked(self, *, text):
         with self.path.open("rb", buffering=0) as raw:
-            stamp = _file_stamp(raw)
-            if self._verified_stamp is not None and stamp != self._verified_stamp:
-                raise CheckpointError(f"checkpoint input changed between reads: {self.path}")
-            checked = _ChecksumStream(raw) if self._verified_stamp is None else None
-            buffer = BufferedReader(checked or raw)
-            with (TextIOWrapper(buffer, encoding="utf-8", newline="") if text else buffer) as stream:
-                yield stream
-                if checked is not None and not checked.eof:
-                    while stream.read(1024 * 1024):
-                        pass
-                if stamp != _file_stamp(raw):
-                    raise CheckpointError(f"checkpoint input changed while reading: {self.path}")
-                if checked is not None:
-                    self._compare(checked.digest.hexdigest())
-                    self._verified_stamp = stamp
+            if self.path.suffix == ".gz":
+                with GzipFile(fileobj=raw, mode="rb") as decoded:
+                    yield from self._open_stream(raw, decoded, text=text)
+            else:
+                yield from self._open_stream(raw, raw, text=text)
+
+    def _open_stream(self, raw, decoded, *, text):
+        stamp = _file_stamp(raw)
+        if self._verified_stamp is not None and stamp != self._verified_stamp:
+            raise CheckpointError(f"checkpoint input changed between reads: {self.path}")
+        checked = _ChecksumStream(decoded) if self._verified_stamp is None else None
+        buffer = BufferedReader(checked or decoded)
+        with (TextIOWrapper(buffer, encoding="utf-8", newline="") if text else buffer) as stream:
+            yield stream
+            if checked is not None and not checked.eof:
+                while stream.read(1024 * 1024):
+                    pass
+            if stamp != _file_stamp(raw):
+                raise CheckpointError(f"checkpoint input changed while reading: {self.path}")
+            if checked is not None:
+                self._compare(checked.digest.hexdigest())
+                self._verified_stamp = stamp
+
+
+def compressed_path(path):
+    return path.with_suffix(path.suffix + ".gz")
+
+
+def checkpoint_output_path(directory, name):
+    """Resolve a logical output to its plain or losslessly compressed file."""
+    plain = directory / name
+    if plain.suffix == ".tsv" and not plain.exists():
+        compressed = compressed_path(plain)
+        if compressed.is_file():
+            return compressed
+    return plain
+
+
+def checkpoint_checksum(path):
+    if path.suffix != ".gz":
+        return sha256_file(path)
+    digest = sha256()
+    with gzip_open(path, "rb") as stream:
+        while data := stream.read(1024 * 1024):
+            digest.update(data)
+    return digest.hexdigest()
 
 
 def checkpoint_table(path, manifest, name, *, required=True):
     expected = manifest["output_checksums"].get(name)
+    physical = checkpoint_output_path(path, name)
     if expected is not None:
-        if not (path / name).is_file():
-            raise CheckpointError(f"checkpoint output is missing: {path / name}")
-        return CheckpointTable(path / name, expected)
-    if required or (path / name).exists():
+        if not physical.is_file():
+            raise CheckpointError(f"checkpoint output is missing: {physical}")
+        return CheckpointTable(physical, expected)
+    if required or physical.exists():
         raise CheckpointError(f"missing checkpoint checksum for {path / name}")
     return None
 
@@ -105,4 +144,7 @@ def checkpoint_table(path, manifest, name, *, required=True):
 def open_table(path):
     if isinstance(path, CheckpointTable):
         return path.open_text()
-    return Path(path).open(newline="", encoding="utf-8")
+    path = Path(path)
+    if path.suffix == ".gz":
+        return gzip_open(path, "rt", newline="", encoding="utf-8")
+    return path.open(newline="", encoding="utf-8")

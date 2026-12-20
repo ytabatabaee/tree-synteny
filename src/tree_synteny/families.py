@@ -810,8 +810,9 @@ def export_finalized_evidence(run_dir, output, table, *, child=None):
         if has_index(finalized):
             _export_indexed_evidence(root, finalized, manifest, temporary, table, child)
         else:
-            checkpoint_table(finalized, manifest, str(source.relative_to(finalized))).verify()
-            shutil.copyfile(source, temporary)
+            evidence = checkpoint_table(finalized, manifest, str(source.relative_to(finalized)))
+            with evidence.open_binary() as stream, temporary.open("wb") as dest:
+                shutil.copyfileobj(stream, dest, length=1024 * 1024)
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)

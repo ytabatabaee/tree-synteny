@@ -6,8 +6,9 @@ import os
 import resource
 import sys
 from contextlib import contextmanager
+from gzip import GzipFile
 from hashlib import sha256
-from io import BufferedWriter, FileIO, TextIOWrapper
+from io import BufferedWriter, FileIO, RawIOBase, TextIOWrapper
 from pathlib import Path
 from time import perf_counter
 
@@ -63,8 +64,38 @@ def hashed_binary_writer(path):
 
 
 @contextmanager
+def gzip_writer(path):
+    """Write a reproducible gzip file with an emphasis on throughput."""
+    with Path(path).open("wb") as raw, GzipFile(filename="", mode="wb", fileobj=raw,
+                                               compresslevel=1, mtime=0) as compressed:
+        yield compressed
+
+
+class _LogicalDigestWriter(RawIOBase):
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = sha256()
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        written = self.stream.write(data)
+        self.digest.update(memoryview(data)[:written])
+        return written
+
+
+@contextmanager
 def hashed_text_writer(path):
     """Hash the UTF-8 bytes written by the buffered text stream."""
+    if Path(path).suffix == ".gz":
+        with (
+            gzip_writer(path) as compressed,
+            _LogicalDigestWriter(compressed) as raw,
+            TextIOWrapper(BufferedWriter(raw), encoding="utf-8", newline="") as text,
+        ):
+            yield text, raw.digest
+        return
     with (
         _DigestFile(path) as raw,
         TextIOWrapper(BufferedWriter(raw), encoding="utf-8", newline="") as text,

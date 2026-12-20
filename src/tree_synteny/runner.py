@@ -16,7 +16,14 @@ from errno import EACCES, EMLINK, ENOSYS, EOPNOTSUPP, EPERM, EXDEV
 from pathlib import Path
 
 from . import __version__
-from .checkpoints import CheckpointError, checkpoint_table, read_checkpoint_manifest
+from .checkpoints import (
+    CheckpointError,
+    checkpoint_checksum,
+    checkpoint_output_path,
+    checkpoint_table,
+    compressed_path,
+    read_checkpoint_manifest,
+)
 from .extract import (
     EdgeExtractionResult,
     EdgeExtractor,
@@ -431,7 +438,7 @@ def load_package(path: str | Path, node_id: str, hal_genome: str, *, blocks_only
     if include_occurrences:
         node_occurrences = tuple(iter_node_occurrences(package_path / "node_occurrences.tsv"))
         leaf_occurrences = tuple(iter_leaf_occurrences(package_path / "leaf_occurrences.tsv"))
-    edge_path = package_path / "parent_edge_runs.tsv"
+    edge_path = checkpoint_output_path(package_path, "parent_edge_runs.tsv")
     edge_runs = tuple(iter_edge_mapping_runs(edge_path)) if edge_path.exists() else ()
     return NodePackage(node_id, hal_genome, package_path, blocks, node_occurrences, leaf_occurrences, manifest, edge_runs)
 
@@ -927,7 +934,7 @@ def _write_internal_checkpoint(
         manifest = manifest | {"output_mode": "compact"}
         if edge_sources is not None:
             for side, source in zip(("left", "right"), edge_sources, strict=True):
-                writers[f"{side}_edge_runs.tsv"] = lambda p, source=source: _link_or_copy(source, p)
+                writers[f"{side}_edge_runs.tsv"] = lambda p, source=source: _link_edge_table(source, p)
         if result.blocks == result.final_blocks:
             writers["final_parent_blocks.tsv"] = lambda p: _link_or_copy(p.with_name("parent_blocks.tsv"), p)
     else:
@@ -963,6 +970,10 @@ def _link_or_copy(source: Path, dest: Path) -> None:
         shutil.copyfile(source, dest)
 
 
+def _link_edge_table(source, dest):
+    _link_or_copy(source, compressed_path(dest) if source.suffix == ".gz" else dest)
+
+
 def _write_checkpoint_files(path: Path, writers: dict[str, object], manifest: dict[str, object]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     backup = path.with_name(path.name + ".backup")
@@ -972,7 +983,8 @@ def _write_checkpoint_files(path: Path, writers: dict[str, object], manifest: di
         shutil.rmtree(backup)
     tmp.mkdir(parents=True)
     written = {filename: writer(tmp / filename) for filename, writer in writers.items()}
-    checksums = {filename: result if isinstance(result, WrittenDigest) else sha256_file(tmp / filename)
+    checksums = {filename: result if isinstance(result, WrittenDigest) else
+                 checkpoint_checksum(checkpoint_output_path(tmp, filename))
                  for filename, result in sorted(written.items())}
     manifest = dict(manifest)
     manifest["output_checksums"] = checksums
@@ -1183,10 +1195,10 @@ def _can_reuse_halsynteny_leaf(
 
 def _validate_output_checksums(path: Path, manifest: dict[str, object]) -> None:
     for filename, expected in manifest.get("output_checksums", {}).items():
-        target = path / filename
+        target = checkpoint_output_path(path, filename)
         if not target.exists():
             raise CheckpointError(f"checkpoint output is missing: {target}")
-        found = sha256_file(target)
+        found = checkpoint_checksum(target)
         if found != expected:
             raise CheckpointError(f"checksum mismatch for {target}")
 

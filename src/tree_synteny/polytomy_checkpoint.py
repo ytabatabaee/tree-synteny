@@ -27,7 +27,7 @@ from .reconcile import (
 from .runner import (
     CHECKPOINT_SCHEMA_VERSION,
     _can_reuse,
-    _link_or_copy,
+    _link_edge_table,
     _parameters,
     _write_checkpoint_files,
 )
@@ -167,7 +167,7 @@ def reconcile_checkpoint(output, step, plan, config, identity):
         (work / "summary.json").write_text(json.dumps(summary) + "\n", encoding="utf-8")
         copies.update({file.name: file for file in work.iterdir()})
         copies["final_parent_blocks.tsv"] = work / "parent_blocks.tsv"
-        writers = {name: (lambda dest, source=source: _link_or_copy(source, dest)) for name, source in copies.items()}
+        writers = {name: (lambda dest, source=source: _link_edge_table(source, dest)) for name, source in copies.items()}
         writers["leaf_occurrences.tsv"] = lambda dest: write_leaf_occurrences(dest, ())
         _write_checkpoint_files(path, writers, {
             "schema_version": CHECKPOINT_SCHEMA_VERSION, "version": __version__, "node_id": step.node_id,

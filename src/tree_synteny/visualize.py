@@ -12,6 +12,8 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
+from .checkpoints import checkpoint_output_path, open_table
+
 CLASSIFICATIONS = ("shared_consistent", "left_only", "right_only", "orientation_conflict",
                    "order_conflict", "duplication_conflict", "ambiguous", "unaligned", "complex")
 STATUSES = ("unique", "duplicated", "ambiguous", "unaligned")
@@ -19,11 +21,12 @@ DEFAULT_MAX_BLOCKS = 5000
 
 
 def _read(path: Path, required=()):
+    path = checkpoint_output_path(path.parent, path.name)
     if not path.exists():
         if required:
             raise ValueError(f"incomplete checkpoint: missing {path}")
         return []
-    with path.open(newline="", encoding="utf-8") as handle:
+    with open_table(path) as handle:
         rows = list(csv.DictReader(handle, delimiter="\t"))
     if required:
         missing = sorted(set(required) - set(rows[0] if rows else []))

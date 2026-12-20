@@ -6,6 +6,7 @@ import csv
 import json
 from collections.abc import Iterable
 from contextlib import ExitStack
+from io import TextIOWrapper
 from itertools import pairwise
 from pathlib import Path
 from sys import intern
@@ -32,7 +33,7 @@ from .reconcile import (
     ProvenanceRecord,
     ReconciledOccurrence,
 )
-from .utils import WrittenDigest, hashed_text_writer
+from .utils import WrittenDigest, gzip_writer, hashed_text_writer
 
 RUN_FIELDS = (
     "anchor_id",
@@ -525,11 +526,15 @@ def _write_dataclasses(path: str | Path, records: Iterable[object], fields: list
 
 
 def _write_tsv_rows(path, fields, rows, *, checksum):
+    path = Path(path)
     with ExitStack() as stack:
         if checksum:
             handle, digest = stack.enter_context(hashed_text_writer(path))
+        elif path.suffix == ".gz":
+            compressed = stack.enter_context(gzip_writer(path))
+            handle = stack.enter_context(TextIOWrapper(compressed, encoding="utf-8", newline=""))
         else:
-            handle = stack.enter_context(Path(path).open("w", newline="", encoding="utf-8"))
+            handle = stack.enter_context(path.open("w", newline="", encoding="utf-8"))
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(fields)
         writer.writerows(rows)

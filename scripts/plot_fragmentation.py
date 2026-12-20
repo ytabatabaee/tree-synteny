@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from gzip import open as gzip_open
 from pathlib import Path
 
 COLORS = {
@@ -14,6 +15,11 @@ COLORS = {
 
 
 def rows(path: Path):
+    compressed = path.with_suffix(path.suffix + ".gz")
+    if not path.exists() and compressed.is_file():
+        with gzip_open(compressed, "rt", newline="", encoding="utf-8") as handle:
+            yield from csv.DictReader(handle, delimiter="\t")
+        return
     with path.open(newline="", encoding="utf-8") as handle:
         yield from csv.DictReader(handle, delimiter="\t")
 

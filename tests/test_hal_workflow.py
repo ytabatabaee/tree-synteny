@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tree_synteny import runner, terminal_edges, workflow
+from tree_synteny.checkpoints import checkpoint_output_path, checkpoint_table
 from tree_synteny.cli import main
 from tree_synteny.extract import EdgeExtractionResult, ExtractionError
 from tree_synteny.families import export_descendants, export_finalized_evidence
@@ -152,11 +153,18 @@ def test_compact_output_preserves_finalized_blocks_and_reuses_exact_edges(tmp_pa
         for field in ("unresolved_conflicts", "edge_run_counts"):
             assert new_manifest[field] == old_manifest[field]
         for name in new_manifest["output_checksums"].keys() & old_manifest["output_checksums"].keys():
-            assert new_manifest["output_checksums"][name] == old_manifest["output_checksums"][name], name
+            if name.endswith("_edge_runs.tsv"):
+                compact_table = checkpoint_table(lean, new_manifest, name)
+                assert compact_table.path.suffix == ".gz"
+                assert read_edge_mapping_runs(compact_table) == read_edge_mapping_runs(original / name)
+            else:
+                assert new_manifest["output_checksums"][name] == old_manifest["output_checksums"][name], name
     for source, dest in (("nodes/A/parent_edge_runs.tsv", "nodes/inner/left_edge_runs.tsv"),
                          ("projections/inner/runs.tsv", "nodes/root/left_edge_runs.tsv")):
-        assert (compact / source).samefile(compact / dest)
-        assert (compact / dest).read_bytes() == (full / dest).read_bytes()
+        source_path = checkpoint_output_path(compact, source)
+        destination_path = checkpoint_output_path(compact, dest)
+        assert source_path.samefile(destination_path)
+        assert read_edge_mapping_runs(destination_path) == read_edge_mapping_runs(full / dest)
 
 
 def test_chain_net_terminal_resumes_verified_stages_and_writes_compact_evidence(tmp_path, monkeypatch):
@@ -259,7 +267,7 @@ def test_chain_net_terminal_resumes_verified_stages_and_writes_compact_evidence(
     full = tmp_path / "full-package"
     import_terminal(full, work, {"format": "chain-net", "path": "query.syntenic.net",
                                 "chains": "score-sorted.chain"}, plan, description["identity"], "A", "root")
-    compact, detailed = (directory / "parent_edge_runs.tsv" for directory in (path, full))
+    compact, detailed = (checkpoint_output_path(directory, "parent_edge_runs.tsv") for directory in (path, full))
     assert compact.stat().st_size < detailed.stat().st_size
     exact = read_edge_mapping_runs(detailed)
     assert len(exact) == 2 and exact[0].command == exact[1].command

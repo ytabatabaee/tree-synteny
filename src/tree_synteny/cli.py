@@ -383,6 +383,13 @@ def _audit_checkpoints(args):
     return 0
 
 
+def _compress_mappings(args):
+    from .mapping_compaction import compress_saved_mappings
+
+    print(json.dumps(compress_saved_mappings(args.run_dirs, apply=args.apply), indent=2))
+    return 0
+
+
 def _export_finalized_evidence(args):
     from .families import export_finalized_evidence
 
@@ -706,6 +713,12 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoints = subparsers.add_parser("audit-checkpoints", help="verify every file listed in checkpoint manifests")
     checkpoints.add_argument("checkpoints", nargs="+", type=Path, metavar="CHECKPOINT")
     checkpoints.set_defaults(func=_audit_checkpoints)
+
+    compact = subparsers.add_parser("compress-mappings", help="compress saved mapping tables in idle workflows")
+    compact.add_argument("run_dirs", nargs="+", type=Path, metavar="RUN_DIRECTORY")
+    compact.add_argument("--apply", action="store_true",
+                         help="replace verified plain tables with gzip files; run only when these workflows are idle")
+    compact.set_defaults(func=_compress_mappings)
 
     descendants = subparsers.add_parser("export-descendants", help="stream exact family descendant support as TSV")
     descendants.add_argument("--run-dir", required=True)

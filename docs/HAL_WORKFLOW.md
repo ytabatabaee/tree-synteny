@@ -75,4 +75,13 @@ Add this section to the configuration to reduce disk use:
 
 Compact mode keeps the same final tables, structural families, uncertainty masks, raw alignments, and exact edge mappings. Reconciliation retains summary counts and skips the detailed atomic interval, provenance, conflict, and merge reports. Ancestral projection retains edge-level statistics and per-block states. Finalization retains breakpoint counts and skips the per-breakpoint JSON report.
 
-Where supported, reconciliation shares the saved edge mapping tables through hard links. On filesystems that disallow hard links, it copies the tables. Both modes validate checkpoint files on resume. Use the default mode, `full`, for tools that need the detailed audit tables or individual breakpoint events.
+Compact terminal and projection checkpoints store their mapping tables as gzip-compressed TSVs. Repeated command strings are encoded once per consecutive group of identical commands. The workflow records the executed commands in the checkpoint provenance, and its readers recover every mapping field. Where supported, reconciliation shares the saved edge tables through hard links. Use the default mode, `full`, for tools that need the detailed audit tables or individual breakpoint events.
+
+To recover disk space from completed checkpoints, first inspect what can be compressed:
+
+```bash
+tree-synteny compress-mappings RUN_DIRECTORY
+tree-synteny compress-mappings RUN_DIRECTORY --apply
+```
+
+Run `--apply` while the selected workflows are idle and their consumers use compression-aware TreeSynteny code. The command verifies the compressed data before replacing the plain edge tables, preserves their logical checksums and manifests, and skips files with hard links outside the selected directories. Supplying multiple idle run directories allows the command to compress their shared tables together. Use `export-finalized-evidence` to obtain ordinary TSVs for external analysis.
