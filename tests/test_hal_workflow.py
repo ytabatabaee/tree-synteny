@@ -143,6 +143,16 @@ def test_compact_output_preserves_finalized_blocks_and_reuses_exact_edges(tmp_pa
     assert not (compact / "nodes/root/merge_decisions.tsv").exists()
     assert not (compact / "projections/inner/psl_provenance.json").exists()
     assert (compact / "projections/inner/raw.psl").is_file()
+    for node in ("inner", "root"):
+        original, lean = (output / "nodes" / node for output in (full, compact))
+        assert (lean / "summary.json").read_bytes() == (original / "summary.json").read_bytes()
+        old_manifest, new_manifest = (
+            json.loads((path / "manifest.json").read_text()) for path in (original, lean)
+        )
+        for field in ("unresolved_conflicts", "edge_run_counts"):
+            assert new_manifest[field] == old_manifest[field]
+        for name in new_manifest["output_checksums"].keys() & old_manifest["output_checksums"].keys():
+            assert new_manifest["output_checksums"][name] == old_manifest["output_checksums"][name], name
     for source, dest in (("nodes/A/parent_edge_runs.tsv", "nodes/inner/left_edge_runs.tsv"),
                          ("projections/inner/runs.tsv", "nodes/root/left_edge_runs.tsv")):
         assert (compact / source).samefile(compact / dest)

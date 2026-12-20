@@ -277,7 +277,7 @@ def submit_slurm(output, tasks, settings):
     return result
 
 
-def _outgoing(output, package, parent):
+def _outgoing(output, package, parent, *, load_runs=True):
     if package.manifest.get("kind") == "leaf":
         manifest, method = package.manifest, package.manifest["terminal_method"]
         if manifest["parent_node"] != parent:
@@ -300,7 +300,7 @@ def _outgoing(output, package, parent):
         block_states = tuple(EdgeBlockState(**row) for row in block_states)
     source = path / "runs.tsv"
     return EdgeExtractionResult(
-        tuple(iter_edge_mapping_runs(source)), unmapped,
+        tuple(iter_edge_mapping_runs(source)) if load_runs else (), unmapped,
         payload["backend"], payload["tool_versions"], tuple(map(tuple, payload["commands"])),
         tuple(payload["warnings"]), (), block_states,
         payload["edge_statistics"],
@@ -489,13 +489,16 @@ def run_task(directory, key):
                 reconcile_checkpoint(output, step, plan, config, identity)
                 return
             ancestors = {item.node_id for item in plan.steps}
-            left, right = (_load_node(output, child, identity, terminal_runs=child not in ancestors)
-                           for child in (step.left_child, step.right_child))
+            log_memory_phase("reconciliation", f"{node}: validating child checkpoints")
+            left, right = (
+                _load_node(output, child, identity, terminal_runs=not compact_output and child not in ancestors)
+                for child in (step.left_child, step.right_child)
+            )
             path = output / "nodes" / node
             if not _can_reuse(path, _parameters(config, plan, identity),
                               _child_manifest_checksums(step, left, right), identity):
-                left_result, left_source = _outgoing(output, left, node)
-                right_result, right_source = _outgoing(output, right, node)
+                left_result, left_source = _outgoing(output, left, node, load_runs=not compact_output)
+                right_result, right_source = _outgoing(output, right, node, load_runs=not compact_output)
                 _reconcile_checkpoint(
                     step, plan, config, identity, path, left, right,
                     left_result, right_result, defaultdict(float),

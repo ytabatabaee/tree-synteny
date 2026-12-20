@@ -1,6 +1,7 @@
 import csv
 import json
 import re
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 
@@ -88,6 +89,33 @@ def test_conflict_atoms_are_never_merge_eligible(classification, reason):
 
 def classifications(result):
     return [atom.classification for atom in result.atomic_intervals]
+
+
+def test_reconciliation_without_audit_rows_preserves_scientific_results():
+    left = [
+        mapped("left", "L1", "l1", 0, 100),
+        mapped("left", "L1", "l1", 110, 200),
+        mapped("left", "L2", "l2", 250, 350, status="ambiguous"),
+    ]
+    right = [
+        mapped("right", "R1", "r1", 0, 100),
+        mapped("right", "R1", "r1", 110, 200),
+        mapped("right", "R2", "r2", 250, 350),
+    ]
+    options = {
+        "parent_node": "parent",
+        "left_node": "left",
+        "right_node": "right",
+        "config": ReconcileConfig(min_block_length=1, max_merge_gap=20, max_child_gap=20, block_aware=True),
+    }
+    full = reconcile_node(left, right, **options)
+    compact = reconcile_node(left, right, **options, detailed_audit=False)
+    assert compact.conflict_count == len(full.conflicts) > 0
+    assert full.merge_decisions
+    assert compact == replace(full, atomic_intervals=(), provenance=(), conflicts=(), merge_decisions=())
+    assert replace(compact, merge_decisions=full.merge_decisions) == reconcile_node(
+        left, right, **options, detailed_audit=False, keep_merge_decisions=True,
+    )
 
 
 def multi_species_internal_fixture():

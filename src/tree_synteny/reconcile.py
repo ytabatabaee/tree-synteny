@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
@@ -19,7 +19,7 @@ from .projection import (
     index_issues,
     source_identity,
 )
-from .utils import accepted_mapping, effective_status, unresolved_mapping
+from .utils import accepted_mapping, effective_status, log_memory_phase, unresolved_mapping
 
 CLASSIFICATIONS = (
     "shared_consistent",
@@ -45,6 +45,15 @@ CONFLICT_REASONS = {
     "complex": "complex_conflict",
 }
 
+
+_CONFLICT_EXPLANATIONS = {
+    "orientation_conflict": "child support has incompatible parent-relative orientations",
+    "order_conflict": "a child occurrence is non-collinear, non-monotonic, or changes chromosome",
+    "duplication_conflict": "candidate copies cannot be paired uniquely by copy identity",
+    "ambiguous": "input mapping is explicitly ambiguous",
+    "unaligned": "one or both sides have explicit unaligned evidence or no usable mapping",
+    "complex": "multiple conflict conditions occur in the same atomic interval",
+}
 
 class BarrierInvariantError(ValueError):
     """A reconciled group lost an evidence or topology barrier."""
@@ -217,6 +226,13 @@ class ReconcileResult:
     projection_segments: tuple[ProjectionSegment, ...] = ()
     projection_issues: tuple[ProjectionIssue, ...] = ()
     local_evidence: tuple[NodeBlock, ...] = ()
+
+    @property
+    def conflict_count(self):
+        if self.conflicts or not self.statistics:
+            return len(self.conflicts)
+        counts = self.statistics.get("classification_counts", {})
+        return sum(counts.get(name, 0) for name in _CONFLICT_EXPLANATIONS)
 
 
 @dataclass(slots=True)
@@ -1023,6 +1039,8 @@ def reconcile_node(
     right_node: str,
     config: ReconcileConfig | None = None,
     profile: dict[str, float] | None = None,
+    detailed_audit: bool = True,
+    keep_merge_decisions: bool = False,
 ) -> ReconcileResult:
     """Reconcile two child systems already mapped into one common parent."""
     config = config or ReconcileConfig(block_aware=True)
@@ -1044,7 +1062,10 @@ def reconcile_node(
             return record.child_node == left_node
 
     order_conflicts = set() if config.block_aware else _order_conflicts(chain.from_iterable(input_sides))
+    projection_start = time.perf_counter()
     segments, issues = analyze_projections(chain.from_iterable(input_sides), config) if config.block_aware else ((), ())
+    log_memory_phase("reconciliation", f"{parent_node}: indexed {len(segments):,} projection segments",
+                     started=projection_start)
     segments_by_chrom, issues_by_chrom = defaultdict(list), defaultdict(list)
     for segment in segments:
         segments_by_chrom[segment.parent_chrom].append(segment)
@@ -1067,11 +1088,22 @@ def reconcile_node(
                               segments_by_chrom[chrom], issues_by_chrom[chrom])
         )
     del by_chrom, segments_by_chrom, issues_by_chrom
+    log_memory_phase("reconciliation", f"{parent_node}: swept {len(atoms):,} intervals", started=stage_start)
     if profile is not None:
         profile["atomic_sweep_and_classification"] += time.perf_counter() - stage_start
 
     groups: list[list[_Atom]] = []
     decisions: list[MergeDecision] = []
+    accepted_merges = 0
+    merge_rejection_counts = Counter()
+
+    def record_decision(decision):
+        nonlocal accepted_merges
+        accepted_merges += int(decision.can_merge)
+        merge_rejection_counts.update(set(decision.rejection_reasons))
+        if detailed_audit or keep_merge_decisions:
+            decisions.append(decision)
+
     hit_barrier = False
     filtered_chains: set[tuple[str, str]] = set()
     stage_start = time.perf_counter()
@@ -1087,14 +1119,14 @@ def reconcile_node(
                 for r in previous.left + previous.right + atom.left + atom.right if r.synteny_chain_id}
             chain_boundary = any(len({chain for node, chain in crossed if node == child}) > 1
                                  for child, _ in crossed)
-            decisions.append(MergeDecision(base.parent_node, base.parent_chrom, base.left_start, base.left_end,
+            record_decision(MergeDecision(base.parent_node, base.parent_chrom, base.left_start, base.left_end,
                 base.right_start, base.right_end, False, "", tuple(dict.fromkeys(base.rejection_reasons + ("intervening_filtered_atom",) +
                     (("synteny_chain_boundary",) if chain_boundary else ()))),
                 base.parent_gap, base.left_child_gaps, base.right_child_gaps))
             groups.append([atom])
         elif groups:
             decision = merge_decision(groups[-1][-1], atom, config, parent_node)
-            decisions.append(decision)
+            record_decision(decision)
             if decision.can_merge:
                 groups[-1].append(atom)
             else:
@@ -1135,16 +1167,22 @@ def reconcile_node(
                 raise BarrierInvariantError(f"parent block has no intervals on {chrom}")
             current_chrom = chrom
             split_records += sum(stats.split for stats in relationship_stats.values())
+            if not detailed_audit:
+                relationship_stats.clear()
 
-        group_coverage: dict[ParentMappedRun, list[int]] = {}
-        for atom in group:
-            atom_length = atom.end - atom.start
-            for record in atom.left + atom.right:
-                values = group_coverage.setdefault(record, [0, 0])
-                values[0] += atom_length
-                values[1] += 1
+        if detailed_audit:
+            group_coverage: dict[ParentMappedRun, list[int]] = {}
+            for atom in group:
+                atom_length = atom.end - atom.start
+                for record in atom.left + atom.right:
+                    values = group_coverage.setdefault(record, [0, 0])
+                    values[0] += atom_length
+                    values[1] += 1
+            records = tuple(sorted(group_coverage, key=_record_sort_key))
+        else:
+            records = tuple(sorted({record for atom in group for record in atom.left + atom.right},
+                                   key=_record_sort_key))
         block_id = f"HMSP{index:08d}"
-        records = tuple(sorted(group_coverage, key=_record_sort_key))
         _validate_barrier_group(group, records, block_aware=config.block_aware)
         block_occurrences = _project_occurrences(
             block_id,
@@ -1189,7 +1227,7 @@ def reconcile_node(
                 len(group),
             )
         )
-        for record in records:
+        for record in records if detailed_audit else ():
             side = "left" if is_left(record) else "right"
             provenance.append(
                 ProvenanceRecord(
@@ -1206,8 +1244,9 @@ def reconcile_node(
     del relationship_stats, atom_chromosomes, groups, projection_issues
 
     atomic_rows: list[AtomicInterval] = []
-    blocks_by_id = {block.block_id: block for block in blocks}
-    for index, (atom, merge_reason) in enumerate(_atoms_with_merge_reasons(atoms, decisions), start=1):
+    blocks_by_id = {block.block_id: block for block in blocks} if detailed_audit else {}
+    atom_audit = _atoms_with_merge_reasons(atoms, decisions) if detailed_audit else ()
+    for index, (atom, merge_reason) in enumerate(atom_audit, start=1):
         merged = bool(atom.block_id and blocks_by_id[atom.block_id].atomic_interval_count > 1)
         atomic_rows.append(
             AtomicInterval(
@@ -1237,14 +1276,6 @@ def reconcile_node(
             )
         )
 
-    explanations = {
-        "orientation_conflict": "child support has incompatible parent-relative orientations",
-        "order_conflict": "a child occurrence is non-collinear, non-monotonic, or changes chromosome",
-        "duplication_conflict": "candidate copies cannot be paired uniquely by copy identity",
-        "ambiguous": "input mapping is explicitly ambiguous",
-        "unaligned": "one or both sides have explicit unaligned evidence or no usable mapping",
-        "complex": "multiple conflict conditions occur in the same atomic interval",
-    }
     conflicts = tuple(
         ConflictRecord(
             parent_node,
@@ -1256,12 +1287,13 @@ def reconcile_node(
             _ids(atom.right, "child_block_id"),
             _ids(atom.left, "copy_id"),
             _ids(atom.right, "copy_id"),
-            explanations[atom.classification],
+            _CONFLICT_EXPLANATIONS[atom.classification],
             "unresolved",
         )
         for atom in atoms
-        if atom.classification in explanations
-    )
+        if atom.classification in _CONFLICT_EXPLANATIONS
+    ) if detailed_audit else ()
+    log_memory_phase("reconciliation", f"{parent_node}: built {len(blocks):,} parent blocks", started=stage_start)
     if profile is not None:
         profile["occurrence_projection_and_provenance"] += time.perf_counter() - stage_start
     warnings = (
@@ -1289,7 +1321,7 @@ def reconcile_node(
         "coarse_parent_blocks": len(blocks),
         "uncovered_parent_gaps": len(parent_gaps),
         "uncovered_parent_gap_bp": sum(gap.parent_end - gap.parent_start for gap in parent_gaps),
-        "accepted_pairwise_merges": sum(d.can_merge for d in decisions),
+        "accepted_pairwise_merges": accepted_merges,
         "compression_ratio": len(blocks) / retained if retained else 0.0,
         "fragmentation_expansion": retained / mapped_blocks if mapped_blocks else 0.0,
         "classification_counts": classification_counts, "classification_bp": classification_bp,
@@ -1298,7 +1330,7 @@ def reconcile_node(
         "ambiguous_mappings": sum(run.status == "ambiguous" for run in chain.from_iterable(input_sides)),
         "unaligned_mappings": sum(run.status == "unaligned" for run in chain.from_iterable(input_sides)),
         "leaf_occurrences_represented": len(occurrences),
-        "merge_rejection_counts": {reason: sum(reason in d.rejection_reasons for d in decisions) for reason in sorted({r for d in decisions for r in d.rejection_reasons})},
+        "merge_rejection_counts": dict(sorted(merge_rejection_counts.items())),
     }
     provenance.sort(key=lambda row: (row.parent_block_id, row.child_side, row.child_node, row.child_block_id,
                                      row.child_occurrence_id, row.source_anchor_id))

@@ -287,8 +287,20 @@ def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package,
 
         left_result = replace(left_result, runs=tuple(map(namespace_hypothesis, left_result.runs)))
         right_result = replace(right_result, runs=tuple(map(namespace_hypothesis, right_result.runs)))
-    left_runs = [run.to_parent_mapped_run() for run in left_result.runs]
-    right_runs = [run.to_parent_mapped_run() for run in right_result.runs]
+    # Compact HAL workflows already validated the immutable edge tables. Decode
+    # directly into the representation used by reconciliation and its counts.
+    stream_edges = compact_output and edge_sources is not None and for_block_aware and config.backend == "hal-psl-piecewise"
+    if stream_edges:
+        left_runs, right_runs = (
+            [run.to_parent_mapped_run() for run in iter_edge_mapping_runs(source)]
+            for source in edge_sources
+        )
+        statistics_runs = (left_runs, right_runs)
+    else:
+        left_runs = [run.to_parent_mapped_run() for run in left_result.runs]
+        right_runs = [run.to_parent_mapped_run() for run in right_result.runs]
+        statistics_runs = (left_result.runs, right_result.runs)
+    log_memory_phase("reconciliation", f"{step.node_id}: loaded {len(left_runs):,} and {len(right_runs):,} runs")
     stage_start = time.perf_counter()
     result = reconcile_node(
         left_runs,
@@ -311,7 +323,10 @@ def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package,
             guide_tree_id=plan.tree_sha256,
         ),
         profile=profile_stages if config.profile else None,
+        detailed_audit=not compact_output,
+        keep_merge_decisions=left_result.edge_statistics is not None or right_result.edge_statistics is not None,
     )
+    log_memory_phase("reconciliation", f"{step.node_id}: reconciled {len(result.blocks):,} blocks", started=stage_start)
     profile_stages["reconciliation_total"] += time.perf_counter() - stage_start
     del left_runs, right_runs
     node_blocks = tuple(
@@ -351,8 +366,7 @@ def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package,
         config,
         left_package,
         right_package,
-        left_result.runs,
-        right_result.runs,
+        *statistics_runs,
         left_result.unmapped,
         right_result.unmapped,
         left_result.tool_versions | right_result.tool_versions,
@@ -365,7 +379,9 @@ def _reconcile_checkpoint(step, plan, config, identity, node_path, left_package,
                "tool_versions": extraction.tool_versions, "warnings": extraction.warnings}
         for side, extraction in (("left", left_result), ("right", right_result))
     }
-    _update_node_statistics(result, left_package, right_package, left_result, right_result, leaf_occurrences)
+    _update_node_statistics(result, left_package, right_package, left_result, right_result,
+                            leaf_occurrences, runs_by_side=statistics_runs)
+    del statistics_runs
     stage_start = time.perf_counter()
     _write_internal_checkpoint(
         node_path,
@@ -601,23 +617,26 @@ def _inherit_saved_evidence(package, extraction):
     return replace(extraction, runs=runs)
 
 
-def _update_node_statistics(result, left_package, right_package, left_result, right_result, leaf_occurrences):
+def _update_node_statistics(result, left_package, right_package, left_result, right_result,
+                            leaf_occurrences, *, runs_by_side=None):
     if result.statistics is None:
         object.__setattr__(result, "statistics", {})
+    if runs_by_side is None:
+        runs_by_side = left_result.runs, right_result.runs
     sides = (("left", left_package, left_result), ("right", right_package, right_result))
-    for side, package, extraction in sides:
+    for (side, package, extraction), runs in zip(sides, runs_by_side, strict=True):
         if extraction.edge_statistics is not None:
             edge_stats = dict(extraction.edge_statistics)
             edge_stats["final_joint_parent_block_count"] = len(result.blocks)
             edge_stats["chain_boundary_merge_rejection_count"] = sum(
                 "synteny_chain_boundary" in decision.rejection_reasons and len({
-                    run.synteny_chain_id for run in extraction.runs
+                    run.synteny_chain_id for run in runs
                     if run.synteny_chain_id and run.parent_chrom == decision.parent_chrom and
                        run.parent_start < decision.right_end and run.parent_end > decision.left_start
                 }) > 1 for decision in result.merge_decisions)
             result.statistics[f"{side}_overlay_statistics"] = edge_stats
         input_blocks = {block.block_id for block in package.blocks}
-        mapped_blocks = {run.child_block_id for run in extraction.runs}
+        mapped_blocks = {run.child_block_id for run in runs}
         unmapped_evidence_blocks = {evidence.child_block_id for evidence in extraction.unmapped}
         expected_unmapped_blocks = input_blocks - mapped_blocks
         if unmapped_evidence_blocks != expected_unmapped_blocks:
@@ -628,7 +647,7 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
         if mapped_blocks | unmapped_blocks != input_blocks or mapped_blocks & unmapped_blocks:
             raise CheckpointError(f"{side} mapped/unmapped child blocks do not cover input blocks")
         status_by_occurrence = {}
-        for run in extraction.runs:
+        for run in runs:
             # A PSL record or inherited subinterval does not create a second
             # input occurrence even if only the clean part has a copy label.
             occurrence = (run.child_block_id if extraction.block_states is not None
@@ -641,9 +660,9 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
         result.statistics[f"{side}_mapped_child_block_count"] = len(mapped_blocks)
         result.statistics[f"{side}_unmapped_child_block_count"] = len(unmapped_blocks)
         result.statistics[f"{side}_mapping_occurrence_count"] = len(status_by_occurrence)
-        result.statistics[f"{side}_mapping_run_count"] = len(extraction.runs)
+        result.statistics[f"{side}_mapping_run_count"] = len(runs)
         result.statistics[f"{side}_psl_hypothesis_count"] = len({
-            (run.child_block_id, run.hypothesis_id) for run in extraction.runs if run.hypothesis_id
+            (run.child_block_id, run.hypothesis_id) for run in runs if run.hypothesis_id
         })
         result.statistics[f"{side}_mapping_status_counts"] = {
             status: sum(value == status for value in status_by_occurrence.values())
@@ -670,7 +689,7 @@ def _update_node_statistics(result, left_package, right_package, left_result, ri
                 effective_counts != result.statistics[f"{side}_effective_status_counts"] or
                 side_denominator != len(input_blocks)):
                 raise CheckpointError(f"{side} raw/effective PSL status counts do not reconcile")
-            for run in extraction.runs:
+            for run in runs:
                 state = states[run.child_block_id]
                 if (status_by_occurrence[run.child_block_id] != state.effective_status
                         or run.raw_mapping_outcome != state.raw_mapping_outcome):
@@ -902,7 +921,7 @@ def _write_internal_checkpoint(
         "right_edge_runs.tsv": lambda p: write_edge_mapping_runs(p, right_runs),
         "left_unmapped_edge_evidence.tsv": lambda p: write_unmapped_edge_evidence(p, left_unmapped),
         "right_unmapped_edge_evidence.tsv": lambda p: write_unmapped_edge_evidence(p, right_unmapped),
-        "summary.json": lambda p: write_summary(p, {"version": __version__, "blocks": len(blocks), "leaf_occurrences": len(leaf_occurrences), "ancestry_links": len(result.occurrences), "compact_ancestry": compact_ancestry, "conflicts": len(result.conflicts), "unmapped_edge_evidence": len(left_unmapped) + len(right_unmapped), "node_statistics": result.statistics or {}, "merge_rejection_counts": (result.statistics or {}).get("merge_rejection_counts", {})}),
+        "summary.json": lambda p: write_summary(p, {"version": __version__, "blocks": len(blocks), "leaf_occurrences": len(leaf_occurrences), "ancestry_links": len(result.occurrences), "compact_ancestry": compact_ancestry, "conflicts": result.conflict_count, "unmapped_edge_evidence": len(left_unmapped) + len(right_unmapped), "node_statistics": result.statistics or {}, "merge_rejection_counts": (result.statistics or {}).get("merge_rejection_counts", {})}),
     }
     if compact_output:
         manifest = manifest | {"output_mode": "compact"}
@@ -1014,7 +1033,7 @@ def _manifest(
         "tool_versions": tool_versions,
         "edge_run_counts": {"left": len(left_runs), "right": len(right_runs)},
         "unmapped_edge_counts": {"left": len(left_unmapped), "right": len(right_unmapped)},
-        "unresolved_conflicts": len(result.conflicts),
+        "unresolved_conflicts": result.conflict_count,
         "warnings": list(result.warnings),
     }
 

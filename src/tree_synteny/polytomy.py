@@ -13,7 +13,7 @@ from .io import validate_parent_runs
 from .models import ParentMappedRun
 from .projection import analyze_projections, clip_issues, index_issues, union_intervals
 from .reconcile import ReconcileConfig
-from .utils import accepted_mapping, effective_status, project_interval
+from .utils import accepted_mapping, effective_status, log_memory_phase, project_interval
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,7 +196,8 @@ def _validated_runs(child_runs, parent_node):
         rows = sorted(child_runs[child], key=lambda run: run.record_id)
         if any(row.child_node != child for row in rows):
             raise ValueError(f"child {child!r} contains records from a different node")
-        errors, notes = validate_parent_runs(rows, parent_node, block_aware=True)
+        log_memory_phase("reconciliation", f"{parent_node}: decoded {len(rows):,} runs from {child}")
+        errors, notes = validate_parent_runs(rows, parent_node, block_aware=True, identities_sorted=True)
         if errors:
             raise ValueError(f"child {child!r}: {'; '.join(errors)}")
         records.extend(rows)

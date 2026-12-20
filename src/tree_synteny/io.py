@@ -401,8 +401,8 @@ def iter_edge_mapping_runs(path: str | Path | CheckpointTable) -> Iterable[EdgeM
                     command = intern(row["command"])
                 yield EdgeMappingRun(
                     intern(row["child_node"]),
-                    row["child_block_id"],
-                    row["child_occurrence_id"],
+                    intern(row["child_block_id"]),
+                    intern(row["child_occurrence_id"]),
                     intern(row["child_chrom"]),
                     int(row["child_start"]),
                     int(row["child_end"]),
@@ -411,7 +411,7 @@ def iter_edge_mapping_runs(path: str | Path | CheckpointTable) -> Iterable[EdgeM
                     int(row["parent_start"]),
                     int(row["parent_end"]),
                     row["strand"],
-                    row["copy_id"],
+                    intern(row["copy_id"]),
                     intern(row["status"]),
                     row["source_anchor_id"],
                     intern(row["tool"]),
@@ -429,7 +429,7 @@ def iter_edge_mapping_runs(path: str | Path | CheckpointTable) -> Iterable[EdgeM
                     row.get("component_id", ""),
                     row.get("current_edge_barrier_status", ""),
                     row.get("current_edge_barrier_reason", ""),
-                    row.get("source_block_id", ""),
+                    intern(row.get("source_block_id", "")),
                     row.get("fragment_id", ""),
                     row.get("projection_copy_id", ""),
                 )
@@ -457,6 +457,7 @@ def read_leaf_seed_blocks(path: str | Path) -> list[dict[str, str]]:
 
 def validate_parent_runs(
     records: list[ParentMappedRun], parent_node: str | None = None, *, block_aware: bool = False,
+    identities_sorted: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Return fatal errors and warnings that require scientific review."""
     errors: list[str] = []
@@ -466,17 +467,21 @@ def validate_parent_runs(
         errors.append(f"mixed parent nodes: {', '.join(parents)}")
     if parent_node is not None and any(record.parent_node != parent_node for record in records):
         errors.append(f"records do not all use requested parent node {parent_node!r}")
-    identities = [record.record_id for record in records]
-    if len(identities) != len(set(identities)):
+    if identities_sorted:
+        identities = (record.record_id for record in records)
+        duplicate = any(a == b for a, b in pairwise(identities))
+    else:
+        duplicate = len(records) != len({record.record_id for record in records})
+    if duplicate:
         errors.append("duplicate record identities")
 
-    occurrence_copies: dict[tuple[str, str, str], set[str]] = {}
-    for record in records:
-        key = (record.child_node, record.child_block_id, record.child_occurrence_id)
-        occurrence_copies.setdefault(key, set()).add(record.copy_id)
-    incompatible = sorted(key for key, copies in occurrence_copies.items() if len(copies) > 1)
-    if incompatible and not block_aware:
-        errors.append("child occurrence identity is associated with incompatible copy IDs")
+    if not block_aware:
+        first_copy: dict[tuple[str, str, str], str] = {}
+        for record in records:
+            key = (record.child_node, record.child_block_id, record.child_occurrence_id)
+            if first_copy.setdefault(key, record.copy_id) != record.copy_id:
+                errors.append("child occurrence identity is associated with incompatible copy IDs")
+                break
 
     ordered = sorted(
         records,
