@@ -22,6 +22,7 @@ from .checkpoints import (
     checkpoint_output_path,
     checkpoint_table,
     compressed_path,
+    optional_polytomy_audit,
     read_checkpoint_manifest,
 )
 from .extract import (
@@ -1197,6 +1198,8 @@ def _validate_output_checksums(path: Path, manifest: dict[str, object]) -> None:
     for filename, expected in manifest.get("output_checksums", {}).items():
         target = checkpoint_output_path(path, filename)
         if not target.exists():
+            if optional_polytomy_audit(manifest, filename):
+                continue
             raise CheckpointError(f"checkpoint output is missing: {target}")
         found = checkpoint_checksum(target)
         if found != expected:
@@ -1204,7 +1207,7 @@ def _validate_output_checksums(path: Path, manifest: dict[str, object]) -> None:
 
 
 def audit_checkpoint(path: Path) -> None:
-    """Verify every table recorded by a completed checkpoint."""
+    """Verify the checkpoint's data and any retained historical audit logs."""
     manifest, _ = read_checkpoint_manifest(path)
     _validate_output_checksums(path, manifest)
 

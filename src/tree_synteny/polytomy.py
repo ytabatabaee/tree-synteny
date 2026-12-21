@@ -175,21 +175,13 @@ def _join(previous, current, block_history, track_history):
     }
 
 
-def _summarize_block(group, children, parent_node, index):
-    covered_by_child = defaultdict(list)
+def _block_components(group):
     evidence_by_component = defaultdict(list)
-    conflicts = defaultdict(set)
     for atom in group:
-        for child, reasons in atom.conflicts.items():
-            conflicts[child].update(reasons)
         for item in atom.evidence:
             child = item.run.child_node
             reasons = tuple(sorted(set(item.reasons) | set(atom.conflicts.get(child, ()))))
-            interval = atom.start, atom.end
-            evidence_by_component[item.run, reasons].append(interval)
-            if not reasons:
-                covered_by_child[child].append(interval)
-    components = []
+            evidence_by_component[item.run, reasons].append((atom.start, atom.end))
     for (run, reasons), intervals in sorted(evidence_by_component.items(), key=lambda cell: (
         cell[0][0].record_id, cell[0][1],
     )):
@@ -197,10 +189,23 @@ def _summarize_block(group, children, parent_node, index):
             child_start, child_end = project_interval(
                 start, end, run.parent_start, run.parent_end, run.start, run.strand,
             )
-            components.append(asdict(run) | {
-                "start": child_start, "end": child_end, "parent_start": start, "parent_end": end,
-                "eligible": not reasons, "exclusion_reasons": reasons,
-            })
+            yield run, reasons, start, end, child_start, child_end
+
+
+def _summarize_block(group, children, parent_node, index):
+    conflicts = defaultdict(set)
+    for atom in group:
+        for child, reasons in atom.conflicts.items():
+            conflicts[child].update(reasons)
+    covered_by_child = defaultdict(list)
+    components = []
+    for run, reasons, start, end, child_start, child_end in _block_components(group):
+        if not reasons:
+            covered_by_child[run.child_node].append((start, end))
+        components.append(asdict(run) | {
+            "start": child_start, "end": child_end, "parent_start": start, "parent_end": end,
+            "eligible": not reasons, "exclusion_reasons": reasons,
+        })
 
     def aligned_length(intervals):
         return sum(end - start for start, end in union_intervals(intervals))

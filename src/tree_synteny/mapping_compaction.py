@@ -1,6 +1,7 @@
 """Losslessly compress saved edge mappings while preserving checkpoint identities."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from hashlib import sha256
 from os import O_RDONLY, close, fsync
 from os import open as open_fd
@@ -9,9 +10,12 @@ from stat import S_IMODE
 from tempfile import NamedTemporaryFile
 
 from .checkpoints import (
+    POLYTOMY_AUDIT_FILES,
     CheckpointError,
     checkpoint_checksum,
+    checkpoint_table,
     compressed_path,
+    optional_polytomy_audit,
     read_checkpoint_manifest,
 )
 from .utils import gzip_writer
@@ -135,3 +139,39 @@ def compress_saved_mappings(directories, *, apply=False):
             summary["new_bytes"] += new_size
     summary["saved_bytes"] = summary["old_bytes"] - summary["new_bytes"]
     return summary
+
+
+def prune_saved_polytomy_audits(directories, *, apply=False):
+    """Remove optional legacy reports while retaining original manifest identities."""
+    from .workflow import _lock
+
+    roots = tuple(dict.fromkeys(Path(directory).resolve() for directory in directories))
+    files = []
+    for root in roots:
+        nodes = root / "nodes"
+        if nodes.is_symlink() or not nodes.is_dir():
+            raise ValueError(f"no local node checkpoints found in {root}")
+        for node in sorted(nodes.iterdir()):
+            if node.is_symlink() or not (node / "COMPLETE").is_file():
+                continue
+            candidates = [node / name for name in POLYTOMY_AUDIT_FILES if (node / name).is_file()]
+            if not candidates:
+                continue
+            with (_lock(root / ".locks" / f"reconcile-{node.name}.lock") if apply else nullcontext()):
+                manifest, _ = read_checkpoint_manifest(node)
+                reports = [path for path in candidates if not path.is_symlink() and path.is_file()
+                           and optional_polytomy_audit(manifest, path.name)
+                           and path.name in manifest["output_checksums"]]
+                if not reports:
+                    continue
+                for name in ("blocks.tsv", "local_evidence.tsv", "node_occurrences.tsv",
+                             "ancestry_links.tsv", "projection_issues.tsv"):
+                    checkpoint_table(node, manifest, name)
+                for path in reports:
+                    info = path.stat()
+                    if apply:
+                        path.unlink()
+                    files.append({"path": str(path), "bytes": info.st_size,
+                                  "unshared_bytes": info.st_size if info.st_nlink == 1 else 0})
+    return {"applied": apply, "files": files, "logical_bytes": sum(row["bytes"] for row in files),
+            "unshared_bytes": sum(row["unshared_bytes"] for row in files)}

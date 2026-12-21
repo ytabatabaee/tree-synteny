@@ -57,9 +57,9 @@ def test_polytomy_checkpoint_runs_through_compact_downward_and_final_export(tmp_
     polytomy = tmp_path / "nodes" / "P"
     edge = checkpoint_output_path(polytomy, "child_0_edge_runs.tsv")
     assert edge.samefile(tmp_path / "nodes" / "A" / "parent_edge_runs.tsv.gz")
-    row = json.loads((polytomy / "polytomy_children.jsonl").read_text())
-    assert row["child_support"]["C"]["state"] == "uncertain"
-    assert row["child_support"]["A"]["aligned_bp"] == row["child_support"]["B"]["aligned_bp"] == 20
+    assert not (polytomy / "polytomy_children.jsonl").exists()
+    assert not (polytomy / "polytomy_boundaries.jsonl").exists()
+    assert "\t10\t30\t" in (polytomy / "ancestry_links.tsv").read_text()
     assert "polytomy_conflict" in (polytomy / "projection_issues.tsv").read_text()
     stats = refine_tree(tree_path=tree, node_map_path=mapping, output_dir=tmp_path, compact_output=True,
                         allow_polytomy=True)
@@ -120,6 +120,6 @@ def test_spilled_polytomy_matches_checkpoint_with_switches_and_competing_placeme
     baseline, spilled = nodes / parent, spill_nodes / parent
     manifest = json.loads((baseline / "manifest.json").read_text())
     assert manifest["warning_count"] > 0
-    assert "competing_placement" in (baseline / "polytomy_children.jsonl").read_text()
+    assert "polytomy_conflict" in (baseline / "projection_issues.tsv").read_text()
     for name in [*manifest["output_checksums"], "manifest.json"]:
         assert (baseline / name).read_bytes() == (spilled / name).read_bytes(), name

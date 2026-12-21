@@ -14,6 +14,13 @@ from pathlib import Path
 
 from .utils import sha256_file
 
+POLYTOMY_AUDIT_FILES = ("polytomy_children.jsonl", "polytomy_boundaries.jsonl")
+
+
+def optional_polytomy_audit(manifest, name):
+    """Historical reports that can be retired without changing checkpoint identity."""
+    return manifest.get("polytomy") is True and name in POLYTOMY_AUDIT_FILES
+
 
 class CheckpointError(RuntimeError):
     """Raised for stale, incomplete, or invalid checkpoint packages."""

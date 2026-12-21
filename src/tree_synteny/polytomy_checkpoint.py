@@ -16,7 +16,7 @@ from .block_inputs import stable_id
 from .checkpoints import checkpoint_table, read_checkpoint_manifest
 from .io import iter_edge_mapping_runs, write_leaf_occurrences, write_unmapped_edge_evidence
 from .models import NodeBlock, NodeBlockOccurrence, UnmappedEdgeEvidence
-from .polytomy import _groups, _spilled_groups, _summarize_block, _validated_runs
+from .polytomy import _block_components, _groups, _spilled_groups, _validated_runs
 from .projection import ProjectionIssue
 from .reconcile import (
     ParentBlock,
@@ -78,9 +78,9 @@ def _read_edges(output, step, identity, inputs, work):
     return tables, copies
 
 
-def _write_block(node, labels, group, index, emit, support):
-    block = _summarize_block(group, labels, node, index)
-    name, chrom, lo, hi = (block[key] for key in ("block_id", "parent_chrom", "start", "end"))
+def _write_block(node, labels, group, index, emit):
+    name = f"POLY{index:08d}"
+    chrom, lo, hi = group[0].chrom, group[0].start, group[-1].end
     local = []
     for atom in group:
         count = len(atom.blocks)
@@ -102,31 +102,29 @@ def _write_block(node, labels, group, index, emit, support):
             emit["parent_gaps.tsv"](ParentGap(name, node, chrom, first.end, second.start))
     represented, copies = set(), set()
     count = 0
-    for piece in block["components"]:
-        child, source, occ, copy, species, start, end = (piece[key] for key in (
-            "child_node", "child_block_id", "child_occurrence_id", "copy_id", "species", "parent_start", "parent_end",
-        ))
-        source_id = piece["source_block_id"] or source
-        if not piece["eligible"]:
-            if set(piece["exclusion_reasons"]) != {"unaligned"}:
+    for run, reasons, start, end, child_start, child_end in _block_components(group):
+        child, source, occ, copy, species = (run.child_node, run.child_block_id, run.child_occurrence_id,
+                                             run.copy_id, run.species)
+        source_id = run.source_block_id or source
+        if reasons:
+            if reasons != ("unaligned",):
                 emit["projection_issues.tsv"](ProjectionIssue(
                     child, source_id, occ, copy, species, chrom, start, end, "polytomy_conflict",
                 ))
             continue
-        occurrence = stable_id("POLYO-", (name, child, source, occ, start, end, piece["start"], piece["end"]))
+        occurrence = stable_id("POLYO-", (name, child, source, occ, start, end, child_start, child_end))
         emit["node_occurrences.tsv"](NodeBlockOccurrence(name, node, chrom, start, end, occurrence, copy,
                                                          "unique", source))
         emit["ancestry_links.tsv"](ReconciledOccurrence(
-            name, occurrence, species, piece["chrom"], piece["start"], piece["end"], piece["strand"], copy,
+            name, occurrence, species, run.chrom, child_start, child_end, run.strand, copy,
             "unique", node, chrom, start, end, "full" if (start, end) == (lo, hi) else "partial",
-            piece["source_anchor_id"], labels[child], child, source, occ, source_id,
+            run.source_anchor_id, labels[child], child, source, occ, source_id,
         ))
         represented.add(species)
         copies.add((child, copy))
         count += 1
     emit["parent_blocks.tsv"](ParentBlock(name, node, chrom, lo, hi, classification, "", "",
                                          len(represented), count, len(copies), status, len(group)))
-    support.write(json.dumps({key: value for key, value in block.items() if key != "components"}) + "\n")
     return classification, hi - lo
 
 
@@ -148,11 +146,8 @@ def reconcile_checkpoint(output, step, plan, config, identity):
         classes, bases, rejections = Counter(), Counter(), Counter()
         with ExitStack() as stack:
             emit = {name: _open_table(stack, work / name, row_type) for name, row_type in TABLES.items()}
-            details = stack.enter_context((work / "polytomy_children.jsonl").open("w", encoding="utf-8"))
-            boundaries = stack.enter_context((work / "polytomy_boundaries.jsonl").open("w", encoding="utf-8"))
 
             def boundary(row):
-                boundaries.write(json.dumps(row) + "\n")
                 if row["decision"] == "split":
                     rejections[row["reason"]] += 1
 
@@ -167,7 +162,7 @@ def reconcile_checkpoint(output, step, plan, config, identity):
             else:
                 raise ValueError(f"unknown polytomy reconciliation backend: {backend!r}")
             for index, group in enumerate(groups, 1):
-                classification, length = _write_block(step.node_id, labels, group, index, emit, details)
+                classification, length = _write_block(step.node_id, labels, group, index, emit)
                 classes[classification] += 1
                 bases[classification] += length
         sample_warnings = []
