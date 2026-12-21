@@ -2,18 +2,31 @@
 
 from heapq import merge
 from itertools import islice
+from os import environ
 from pickle import HIGHEST_PROTOCOL, dump, load
+from resource import RLIM_INFINITY, RLIMIT_NOFILE, getrlimit
+
+
+def _merge_fan_in():
+    """Reserve descriptors and memory for the sweep while avoiding extra merge passes."""
+    allocation = environ.get("SLURM_MEM_PER_NODE", "")
+    # A stream holds a 1 MiB input buffer and up to 256 decoded records.
+    # Reserve 64 MiB per stream to leave space for the sweep and output buffers.
+    memory_limit = max(24, int(allocation) // 64) if allocation.isdecimal() else 24
+    descriptor_limit, _ = getrlimit(RLIMIT_NOFILE)
+    available = 768 if descriptor_limit == RLIM_INFINITY else max(2, descriptor_limit - 64)
+    return min(768, memory_limit, available)
 
 
 class SortedRuns:
     """Sort bounded batches and merge them with a bounded file fan-in."""
 
-    def __init__(self, directory, key, *, batch_size=500_000, fan_in=24):
+    def __init__(self, directory, key, *, batch_size=500_000, fan_in=None):
         directory.mkdir()
         self.directory = directory
         self.key = key
         self.batch_size = batch_size
-        self.fan_in = fan_in
+        self.fan_in = _merge_fan_in() if fan_in is None else fan_in
         self.pending = []
         self.paths = []
         self.next_path = 0

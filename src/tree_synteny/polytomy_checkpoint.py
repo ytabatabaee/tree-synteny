@@ -6,10 +6,12 @@ import csv
 import json
 from collections import Counter
 from contextlib import ExitStack
+from functools import partial
 from itertools import pairwise
 from os import environ
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 from . import __version__
 from .block_inputs import stable_id
@@ -33,7 +35,7 @@ from .runner import (
     _write_checkpoint_files,
 )
 from .tree import incoming_edges
-from .utils import log_memory_phase
+from .utils import WrittenDigest, hashed_text_writer, log_memory_phase
 
 TABLES = {
     "blocks.tsv": NodeBlock, "local_evidence.tsv": NodeBlock, "node_occurrences.tsv": NodeBlockOccurrence,
@@ -43,11 +45,16 @@ TABLES = {
 
 
 def _open_table(stack, path, row_type):
-    handle = stack.enter_context(path.open("w", newline="", encoding="utf-8"))
+    handle, digest = stack.enter_context(hashed_text_writer(path))
     fields = tuple(row_type.__dataclass_fields__)
     writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
     writer.writerow(fields)
-    return lambda row: writer.writerow(tuple(getattr(row, field) for field in fields))
+    return (lambda row: writer.writerow(tuple(getattr(row, field) for field in fields))), digest
+
+
+def _publish_table(source, digest, dest):
+    _link_edge_table(source, dest)
+    return digest
 
 
 def _read_edges(output, step, identity, inputs, work):
@@ -145,7 +152,8 @@ def reconcile_checkpoint(output, step, plan, config, identity):
         backend = environ.get("TREE_SYNTENY_POLYTOMY_BACKEND", "memory")
         classes, bases, rejections = Counter(), Counter(), Counter()
         with ExitStack() as stack:
-            emit = {name: _open_table(stack, work / name, row_type) for name, row_type in TABLES.items()}
+            outputs = {name: _open_table(stack, work / name, row_type) for name, row_type in TABLES.items()}
+            emit = {name: emit_row for name, (emit_row, _) in outputs.items()}
 
             def boundary(row):
                 if row["decision"] == "split":
@@ -177,8 +185,10 @@ def reconcile_checkpoint(output, step, plan, config, identity):
         (work / "summary.json").write_text(json.dumps(summary) + "\n", encoding="utf-8")
         copies.update({file.name: file for file in work.iterdir() if file.is_file()})
         copies["final_parent_blocks.tsv"] = work / "parent_blocks.tsv"
-        writers = {name: (lambda dest, source=source: _link_edge_table(source, dest)) for name, source in copies.items()}
+        digests = {work / name: WrittenDigest(digest.hexdigest()) for name, (_, digest) in outputs.items()}
+        writers = {name: partial(_publish_table, source, digests.get(source)) for name, source in copies.items()}
         writers["leaf_occurrences.tsv"] = lambda dest: write_leaf_occurrences(dest, ())
+        started = perf_counter()
         _write_checkpoint_files(path, writers, {
             "schema_version": CHECKPOINT_SCHEMA_VERSION, "version": __version__, "node_id": step.node_id,
             "hal_genome": step.hal_genome, "children": list(step.child_ids), "run_identity": identity,
@@ -186,3 +196,4 @@ def reconcile_checkpoint(output, step, plan, config, identity):
             "parameters": parameters, "input_checkpoint_checksums": inputs, "output_mode": "compact",
             "warnings": sample_warnings, "warning_count": warning_count, "polytomy": True,
         })
+        log_memory_phase("reconciliation", f"{step.node_id}: published checkpoint", started=started)
