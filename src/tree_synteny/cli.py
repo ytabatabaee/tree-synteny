@@ -474,6 +474,15 @@ def _visualize_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _branch_rearrangements(args):
+    from .branch_rearrangements import export_branches
+
+    result = export_branches(args.run_dir, args.output_dir, min_anchor_span=args.min_anchor_span,
+                             max_gap=args.max_gap)
+    print(f"exported {len(result['edges']):,} branches with {result['anchors']:,} finalized root anchors")
+    return 0
+
+
 def _audit_liftover(args: argparse.Namespace) -> int:
     summary = audit_liftover(
         hal_path=args.hal,
@@ -765,6 +774,15 @@ def build_parser() -> argparse.ArgumentParser:
     chromosomes.add_argument("--max-unobserved-path-bp", type=int, default=50,
                              help="maximum unobserved interior sequence per supporting leaf")
     chromosomes.set_defaults(func=_reconstruct_chromosomes)
+
+    branches = subparsers.add_parser(
+        "branch-rearrangements", help="export finalized block correspondences and supported rearrangement candidates",
+    )
+    branches.add_argument("--run-dir", required=True)
+    branches.add_argument("--output-dir", required=True)
+    branches.add_argument("--min-anchor-span", type=int, help="override the saved root span cutoff")
+    branches.add_argument("--max-gap", type=int, default=100_000, help="maximum gap for a breakpoint junction in bp")
+    branches.set_defaults(func=_branch_rearrangements)
 
     evidence = subparsers.add_parser("export-finalized-evidence", help="write one detailed finalization TSV")
     evidence.add_argument("--run-dir", required=True)

@@ -101,6 +101,16 @@ Use `--holdout-leaf ASSEMBLY` to exclude that assembly from both join scores whi
 
 Enable `--intervening-path-joins` to run the flank pass and then test longer paths on each ancestral sequence. The additional pass tests bounded runs of existing blocks between open ends. Supporting leaves must preserve the order, orientation, and family of each observed interior block. Short unobserved intervals can contribute unknown evidence in one leaf, within 5% of the interior span and `--max-unobserved-path-bp`. Every intervening block still requires an observation in the supporting ingroup, and the path needs support from two child lineages. Existing joins, uncertainty masks, competing copies, and cycles constrain acceptance. `--max-path-blocks` bounds the search, and the flank gap limit applies to both the ancestral interval and the mapped leaf interval. The phase writes `flank_fragments.tsv` for the previous pass and `intervening_paths.tsv` for the tested paths.
 
+## Rearrangement candidates by branch
+
+```sh
+tree-synteny branch-rearrangements --run-dir pilot-output --output-dir branch-maps
+```
+
+The command follows finalized root anchors through accepted exact links and applies the saved final block filters. Use `--min-anchor-span` to override the saved root span cutoff. `branches.tsv` summarizes the signed span links and candidates, and `events.tsv` lists breakpoint intervals and sister-lineage support. `branch-index.json` indexes the per-branch map assets.
+
+An inversion candidate requires two changed junctions and the same uniquely mapped internal blocks in reverse order and orientation relative to the flanks. A two-junction exchange across different sequences is reported separately. Calls depend on the saved ancestral order and block resolution. Sequence ends, uncertain placements, and unsupported joins remain unresolved.
+
 ## Documentation
 
 - [Run from a HAL file with local workers or Slurm](docs/HAL_WORKFLOW.md)
