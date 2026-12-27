@@ -1,7 +1,7 @@
 """Verify native and recovered projection evidence against the legacy checkpoint reader."""
 
-from dataclasses import asdict
 import json
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
