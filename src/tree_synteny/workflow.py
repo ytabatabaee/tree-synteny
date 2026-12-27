@@ -18,15 +18,18 @@ from tempfile import mkdtemp
 from time import perf_counter
 
 from .block_inputs import block_runs, read_block_source
-from .checkpoints import checkpoint_output_path, compressed_path
+from .checkpoints import checkpoint_output_path, checkpoint_table, compressed_path
 from .extract import EdgeExtractionResult
 from .hal import _run_hal_stats
 from .io import (
+    PROJECTION_UNMAPPED_TABLE,
     iter_edge_mapping_runs,
+    iter_unmapped_edge_evidence,
     write_edge_mapping_runs,
     write_leaf_occurrences,
     write_node_blocks,
     write_node_occurrences,
+    write_unmapped_edge_evidence,
 )
 from .models import (
     EdgeBlockState,
@@ -295,7 +298,11 @@ def _outgoing(output, package, parent, *, load_runs=True):
         raise CheckpointError(f"projection is stale: {path}")
     _can_reuse(path, metadata["parameters"], {}, package.manifest["run_identity"])
     payload = _read_json(path / "extraction.json")
-    unmapped = tuple(UnmappedEdgeEvidence(**row) for row in payload.pop("unmapped"))
+    unmapped_table = checkpoint_table(path, metadata, PROJECTION_UNMAPPED_TABLE, required=False)
+    if unmapped_table is None:
+        unmapped = tuple(UnmappedEdgeEvidence(**row) for row in payload.pop("unmapped"))
+    else:
+        unmapped = tuple(iter_unmapped_edge_evidence(unmapped_table))
     block_states = payload.pop("block_states")
     if block_states is not None:
         block_states = tuple(EdgeBlockState(**row) for row in block_states)
@@ -339,7 +346,6 @@ def _save_project(output, identity, description, package, parent, *, compact_out
     )
     payload = {name: getattr(extracted, name) for name in
                ("backend", "tool_versions", "commands", "warnings", "edge_statistics")}
-    payload["unmapped"] = [asdict(row) for row in extracted.unmapped]
     payload["block_states"] = (None if extracted.block_states is None else
                                [asdict(row) for row in extracted.block_states])
     writers = {name: (lambda dest, value=value: dest.write_text(value))
@@ -347,6 +353,9 @@ def _save_project(output, identity, description, package, parent, *, compact_out
     writers.update({
         "runs.tsv": lambda dest: _write_workflow_edge(dest, extracted.runs, compact_output),
         "extraction.json": lambda dest: _write_json_atomic(dest, payload),
+        PROJECTION_UNMAPPED_TABLE: lambda dest: write_unmapped_edge_evidence(
+            compressed_path(dest) if compact_output else dest, extracted.unmapped, checksum=True,
+        ),
     })
     manifest = _manifest_parameters(identity, parameters)
     if compact_output:

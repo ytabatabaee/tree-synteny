@@ -160,6 +160,8 @@ EDGE_MAPPING_FIELDS = EDGE_MAPPING_CORE_FIELDS + (
 _COMMAND_RLE_FIELD = "command_rle"
 _COMMAND_INDEX = EDGE_MAPPING_FIELDS.index("command")
 
+PROJECTION_UNMAPPED_TABLE = "unmapped_edge_evidence.tsv"
+
 UNMAPPED_EDGE_FIELDS = (
     "child_node",
     "parent_node",
@@ -662,10 +664,26 @@ def write_parent_runs(path: str | Path, records: Iterable[ParentMappedRun]) -> N
     _write_dataclasses(path, records, list(PARENT_RUN_FIELDS))
 
 
+def iter_unmapped_edge_evidence(
+    path: str | Path | CheckpointTable,
+) -> Iterable[UnmappedEdgeEvidence]:
+    with open_table(path) as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if reader.fieldnames != list(UNMAPPED_EDGE_FIELDS):
+            raise ValueError("Invalid unmapped edge evidence header")
+        for line, row in enumerate(reader, 2):
+            try:
+                row["child_start"] = int(row["child_start"])
+                row["child_end"] = int(row["child_end"])
+                yield UnmappedEdgeEvidence(**row)
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"Invalid unmapped edge evidence at line {line}: {error}") from error
+
+
 def write_unmapped_edge_evidence(
-    path: str | Path, records: Iterable[UnmappedEdgeEvidence]
-) -> None:
-    _write_dataclasses(path, records, list(UNMAPPED_EDGE_FIELDS))
+    path: str | Path, records: Iterable[UnmappedEdgeEvidence], *, checksum=False,
+):
+    return _write_dataclasses(path, records, list(UNMAPPED_EDGE_FIELDS), checksum=checksum)
 
 
 def write_merge_decisions(path: str | Path, records: Iterable[MergeDecision]) -> None:

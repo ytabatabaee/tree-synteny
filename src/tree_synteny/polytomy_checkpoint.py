@@ -15,8 +15,13 @@ from time import perf_counter
 
 from . import __version__
 from .block_inputs import stable_id
-from .checkpoints import checkpoint_table, read_checkpoint_manifest
-from .io import iter_edge_mapping_runs, write_leaf_occurrences, write_unmapped_edge_evidence
+from .checkpoints import CheckpointTable, checkpoint_table, read_checkpoint_manifest
+from .io import (
+    PROJECTION_UNMAPPED_TABLE,
+    iter_edge_mapping_runs,
+    write_leaf_occurrences,
+    write_unmapped_edge_evidence,
+)
 from .models import NodeBlock, NodeBlockOccurrence, UnmappedEdgeEvidence
 from .polytomy import _block_components, _groups, _spilled_groups, _validated_runs
 from .projection import ProjectionIssue
@@ -57,8 +62,20 @@ def _publish_table(source, digest, dest):
     return digest
 
 
+def _recovered_unmapped_table(directory, metadata, projection_digest):
+    if not (directory / "COMPLETE").is_file():
+        raise ValueError(f"Incomplete recovered projection evidence: {directory}")
+    receipt = json.loads((directory / "receipt.json").read_text())
+    source_digest = metadata["output_checksums"].get("extraction.json")
+    if (source_digest is None or receipt["projection_manifest_sha256"] != projection_digest
+            or receipt["extraction_sha256"] != source_digest):
+        raise ValueError(f"Recovered evidence belongs to a different projection: {directory}")
+    return CheckpointTable(directory / PROJECTION_UNMAPPED_TABLE, receipt["table_sha256"])
+
+
 def _read_edges(output, step, identity, inputs, work):
     tables, copies = {}, {}
+    recovery = environ.get("TREE_SYNTENY_RECOVERED_UNMAPPED")
     for label, child in incoming_edges(step.child_ids):
         package = output / "nodes" / child
         manifest, digest = read_checkpoint_manifest(package)
@@ -70,16 +87,27 @@ def _read_edges(output, step, identity, inputs, work):
             table = checkpoint_table(package, manifest, "parent_edge_runs.tsv")
         else:
             projection = output / "projections" / child
-            metadata, _ = read_checkpoint_manifest(projection)
+            metadata, projection_digest = read_checkpoint_manifest(projection)
             if (metadata["run_identity"] != identity
                     or metadata["parameters"] != {"child_manifest": digest, "parent": step.node_id}):
                 raise ValueError(f"Projection for {child} has the wrong dependency or ancestor")
             table = checkpoint_table(projection, metadata, "runs.tsv")
-            with checkpoint_table(projection, metadata, "extraction.json").open_text() as handle:
-                unmapped = json.load(handle)["unmapped"]
             name = f"{label}_unmapped_edge_evidence.tsv"
-            write_unmapped_edge_evidence(work / name, (UnmappedEdgeEvidence(**row) for row in unmapped))
-            copies[name] = work / name
+            evidence = checkpoint_table(projection, metadata, PROJECTION_UNMAPPED_TABLE, required=False)
+            if evidence is None and recovery:
+                evidence = _recovered_unmapped_table(
+                    Path(recovery) / child, metadata, projection_digest,
+                )
+            if evidence is not None:
+                evidence.verify()
+                copies[name] = evidence.path
+            else:
+                with checkpoint_table(projection, metadata, "extraction.json").open_text() as handle:
+                    unmapped = json.load(handle)["unmapped"]
+                write_unmapped_edge_evidence(
+                    work / name, (UnmappedEdgeEvidence(**row) for row in unmapped),
+                )
+                copies[name] = work / name
         tables[child] = table
         copies[f"{label}_edge_runs.tsv"] = table.path
     return tables, copies
