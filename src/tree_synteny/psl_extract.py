@@ -295,7 +295,6 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
 
         command = (self.hal_liftover, "--outPSLWithName", str(self.hal_path), child_hal_genome,
                    "child.bed", parent_hal_genome, "parent.psl")
-        command_json = json.dumps(command)
         with tempfile.TemporaryDirectory(prefix="hms-psl-piecewise-") as temp_name:
             temp = Path(temp_name)
             (temp / "child.bed").write_text("".join(
@@ -317,6 +316,16 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
             raw = path.read_text(encoding="utf-8")
             grouped = read_source_psl(path)
             log_memory_phase("projection", f"parsed PSL for {len(grouped):,} source blocks", started=started)
+        return self._from_psl_groups(
+            child_node_id, parent_node_id, blocks, grouped, command=command,
+            local_evidence=local_evidence, raw=raw, stdout=completed.stdout, stderr=completed.stderr,
+            detailed_audit=detailed_audit,
+        )
+
+    def _from_psl_groups(self, child_node_id, parent_node_id, blocks, grouped, *, command,
+                         local_evidence, raw="", stdout="", stderr="", detailed_audit=False):
+        """Apply the native piecewise rules to complete groups for supplied source blocks."""
+        command_json = json.dumps(command)
         if set(grouped) - {b.block_id for b in blocks}:
             raise ExtractionError("halLiftover PSL returned unknown block IDs")
 
@@ -494,7 +503,7 @@ class HalPslPiecewiseExtractor(HalPslConservativeExtractor):
         if detailed_audit:
             statistics["blocks"] = block_statistics
         return self._piecewise_result(runs, unmapped, (command,), raw,
-                                      completed.stdout, completed.stderr, tuple(states), statistics,
+                                      stdout, stderr, tuple(states), statistics,
                                       detailed_audit=detailed_audit)
 
     def _piecewise_result(self, runs, unmapped, commands, raw, stdout, stderr, states, statistics=None,
