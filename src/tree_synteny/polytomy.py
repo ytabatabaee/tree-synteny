@@ -52,6 +52,15 @@ def _placement_key(row, child_chrom, copy_id, hypothesis):
 
 
 def _projection_evidence(records, config, *, segment_prefix=""):
+    if len(records) == 1:
+        run = records[0]
+        if (run.status == "unique" and not run.hypothesis_id
+                and run.inherited_barrier_status in {"", "unique"}
+                and run.current_edge_barrier_status in {"", "unique"}):
+            # A single certain component forms the first segment and has no
+            # competing geometry within its source occurrence.
+            yield _Evidence(run, run.parent_start, run.parent_end, segment_prefix + "SEG00000001", ())
+            return
     segments, issues = analyze_projections(records, config)
     by_placement = defaultdict(list)
     for segment in segments:
@@ -89,26 +98,26 @@ def _projection_evidence(records, config, *, segment_prefix=""):
 
 
 def _make_atom(chrom, start, end, items):
-    block_ids, segment_ids, conflicts = defaultdict(set), defaultdict(set), defaultdict(set)
+    blocks, tracks, conflicts = {}, {}, defaultdict(set)
     for item in items:
-        child = item.run.child_node
+        run = item.run
+        child = run.child_node
         if item.reasons:
-            conflicts[child].update(set(item.reasons) - {"unaligned"})
+            if item.reasons != ("unaligned",):
+                conflicts[child].update(reason for reason in item.reasons if reason != "unaligned")
             continue
-        block_ids[child].add(item.run.child_block_id)
-        segment_ids[child, item.run.species].add(item.segment)
-    for child, blocks in block_ids.items():
-        if len(blocks) > 1:
+        if blocks.setdefault(child, run.child_block_id) != run.child_block_id:
             conflicts[child].add("competing_child_blocks")
-    for (child, _), tracks in segment_ids.items():
-        if len(tracks) > 1:
+        key = child, run.species
+        if tracks.setdefault(key, item.segment) != item.segment:
             conflicts[child].add("competing_child_occurrences")
     blocked = {child: tuple(sorted(reasons)) for child, reasons in conflicts.items() if reasons}
-    return _Atom(
-        chrom, start, end, tuple(sorted(items, key=lambda item: item.run.record_id)),
-        {child: next(iter(ids)) for child, ids in block_ids.items() if child not in blocked},
-        {key: next(iter(ids)) for key, ids in segment_ids.items() if key[0] not in blocked}, blocked,
-    )
+    if blocked:
+        for child in blocked:
+            blocks.pop(child, None)
+        tracks = {key: segment for key, segment in tracks.items() if key[0] not in blocked}
+    # The block writer orders the distinct components after merging their spans.
+    return _Atom(chrom, start, end, tuple(items), blocks, tracks, blocked)
 
 
 def _atoms(observations):
@@ -175,17 +184,42 @@ def _join(previous, current, block_history, track_history):
     }
 
 
+def _split_reason(previous, current, block_history, track_history):
+    """Return the compact checkpoint's rejection reason without building an audit row."""
+    if previous.conflicts or current.conflicts:
+        return "conflicting_evidence"
+    for child, block in current.blocks.items():
+        if block_history.get(child, block) != block:
+            return "conflicting_evidence"
+    continues = False
+    for track, segment in current.tracks.items():
+        if track_history.get(track, segment) != segment:
+            return "conflicting_evidence"
+        if previous.tracks.get(track) == segment:
+            continues = True
+    return None if continues else "no_continuing_projection"
+
+
 def _block_components(group):
     evidence_by_component = defaultdict(list)
     for atom in group:
+        start, end = atom.start, atom.end
         for item in atom.evidence:
-            child = item.run.child_node
-            reasons = tuple(sorted(set(item.reasons) | set(atom.conflicts.get(child, ()))))
-            evidence_by_component[item.run, reasons].append((atom.start, atom.end))
+            run = item.run
+            conflicts = atom.conflicts.get(run.child_node, ())
+            reasons = item.reasons or conflicts
+            if item.reasons and conflicts and item.reasons != conflicts:
+                reasons = tuple(sorted(set(item.reasons).union(conflicts)))
+            intervals = evidence_by_component[run, reasons]
+            # Atoms are nonoverlapping and arrive in coordinate order.
+            if intervals and start <= intervals[-1][1]:
+                intervals[-1] = (intervals[-1][0], end)
+            else:
+                intervals.append((start, end))
     for (run, reasons), intervals in sorted(evidence_by_component.items(), key=lambda cell: (
         cell[0][0].record_id, cell[0][1],
     )):
-        for start, end in union_intervals(intervals):
+        for start, end in intervals:
             child_start, child_end = project_interval(
                 start, end, run.parent_start, run.parent_end, run.start, run.strand,
             )
@@ -246,19 +280,26 @@ def _validated_runs(child_runs, parent_node):
     return records, warnings
 
 
-def _groups(records, config, boundary):
-    yield from _group_atoms(_atoms(_projection_evidence(records, config)), boundary)
+def _groups(records, config, boundary, *, summarize=False):
+    yield from _group_atoms(_atoms(_projection_evidence(records, config)), boundary, summarize=summarize)
 
 
-def _group_atoms(atoms, boundary):
+def _group_atoms(atoms, boundary, *, summarize=False):
     group = []
     block_history, track_history = {}, {}
     for current in atoms:
-        decision = None
+        can_join = False
         if group and group[-1].chrom == current.chrom:
-            decision = _join(group[-1], current, block_history, track_history)
-            boundary(decision)
-        if group and (decision is None or decision["decision"] == "split"):
+            if summarize:
+                reason = _split_reason(group[-1], current, block_history, track_history)
+                can_join = reason is None
+                if reason is not None:
+                    boundary(reason)
+            else:
+                decision = _join(group[-1], current, block_history, track_history)
+                can_join = decision["decision"] == "join"
+                boundary(decision)
+        if group and not can_join:
             yield group
             group = []
             block_history.clear()
@@ -293,7 +334,7 @@ def _note_overlaps(evidence, warnings):
         yield item
 
 
-def _spilled_groups(child_runs, parent_node, config, boundary, scratch):
+def _spilled_groups(child_runs, parent_node, config, boundary, scratch, *, summarize=False):
     origins = SortedRuns(scratch / "origins", _source_key)
     for child, records in sorted(child_runs.items()):
         count = 0
@@ -319,7 +360,7 @@ def _spilled_groups(child_runs, parent_node, config, boundary, scratch):
 
     warnings = SortedRuns(scratch / "warnings", None)
     observations = _note_overlaps(evidence.rows(), warnings)
-    groups = _group_atoms(_sorted_atoms(observations), boundary)
+    groups = _group_atoms(_sorted_atoms(observations), boundary, summarize=summarize)
     return groups, (warning for (_, warning), _ in groupby(warnings.rows()))
 
 

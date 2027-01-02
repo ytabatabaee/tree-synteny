@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import ExitStack
 from functools import partial
 from itertools import pairwise
+from operator import attrgetter
 from os import environ
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,7 +55,8 @@ def _open_table(stack, path, row_type):
     fields = tuple(row_type.__dataclass_fields__)
     writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
     writer.writerow(fields)
-    return (lambda row: writer.writerow(tuple(getattr(row, field) for field in fields))), digest
+    values = attrgetter(*fields)
+    return (lambda row: writer.writerow(row if isinstance(row, tuple) else values(row))), digest
 
 
 def _publish_table(source, digest, dest):
@@ -128,7 +130,10 @@ def _write_block(node, labels, group, index, emit):
         if local and local[-1].end == row.start and (local[-1].classification, local[-1].mapping_status) == (classification, status):
             row = NodeBlock(name, node, chrom, local.pop().start, row.end, classification, status)
         local.append(row)
-    classification, status = summarize_local_evidence(local)
+    if len(local) == 1:
+        classification, status = local[0].classification, local[0].mapping_status
+    else:
+        classification, status = summarize_local_evidence(local)
     for row in local:
         emit["local_evidence.tsv"](row)
     emit["blocks.tsv"](NodeBlock(name, node, chrom, lo, hi, classification, status))
@@ -148,9 +153,8 @@ def _write_block(node, labels, group, index, emit):
                 ))
             continue
         occurrence = stable_id("POLYO-", (name, child, source, occ, start, end, child_start, child_end))
-        emit["node_occurrences.tsv"](NodeBlockOccurrence(name, node, chrom, start, end, occurrence, copy,
-                                                         "unique", source))
-        emit["ancestry_links.tsv"](ReconciledOccurrence(
+        emit["node_occurrences.tsv"]((name, node, chrom, start, end, occurrence, copy, "unique", source))
+        emit["ancestry_links.tsv"]((
             name, occurrence, species, run.chrom, child_start, child_end, run.strand, copy,
             "unique", node, chrom, start, end, "full" if (start, end) == (lo, hi) else "partial",
             run.source_anchor_id, labels[child], child, source, occ, source_id,
@@ -183,17 +187,16 @@ def reconcile_checkpoint(output, step, plan, config, identity):
             outputs = {name: _open_table(stack, work / name, row_type) for name, row_type in TABLES.items()}
             emit = {name: emit_row for name, (emit_row, _) in outputs.items()}
 
-            def boundary(row):
-                if row["decision"] == "split":
-                    rejections[row["reason"]] += 1
+            def reject(reason):
+                rejections[reason] += 1
 
             if backend == "spill":
-                groups, warnings = _spilled_groups(child_runs, step.node_id, shared, boundary, work)
+                groups, warnings = _spilled_groups(child_runs, step.node_id, shared, reject, work, summarize=True)
             elif backend == "memory":
                 records, warnings = _validated_runs(child_runs, step.node_id)
                 log_memory_phase("reconciliation",
                                  f"{step.node_id}: {len(records):,} exact components across {len(labels)} children")
-                groups = _groups(records, shared, boundary)
+                groups = _groups(records, shared, reject, summarize=True)
                 del records
             else:
                 raise ValueError(f"unknown polytomy reconciliation backend: {backend!r}")

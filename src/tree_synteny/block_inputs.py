@@ -16,9 +16,11 @@ from .models import EdgeMappingRun, UnmappedEdgeEvidence
 from .projection import source_occurrence, union_intervals
 from .utils import compatible_copies, effective_status, project_interval, sha256_file
 
+_encode_stable_id = json.JSONEncoder(sort_keys=True).encode
+
 
 def stable_id(prefix, value):
-    return prefix + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:24]
+    return prefix + hashlib.sha256(_encode_stable_id(value).encode()).hexdigest()[:24]
 
 
 def _open(path):
