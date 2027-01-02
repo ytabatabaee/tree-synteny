@@ -13,7 +13,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from heapq import heappop, heappush
-from itertools import pairwise
+from itertools import islice, pairwise
 from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
@@ -43,6 +43,7 @@ from .io import (
 )
 from .local_evidence import LocalEvidence, apply_placement_conflicts
 from .projection import RefinedPieces, index_issues
+from .refined_lineage import RefinedLineage
 from .tree import incoming_edges
 from .utils import WrittenDigest, hashed_text_writer, log_memory_phase
 
@@ -71,11 +72,23 @@ def _quantile(values, fraction):
     return values[lo] + (values[hi] - values[lo]) * (position - lo)
 
 
+def _ordered_blocks(blocks):
+    return sorted(blocks, key=lambda block: (block.chrom, block.start, block.end, block.block_id))
+
+
 def refine_blocks(blocks, cuts, ambiguous_cuts=(), *, local_evidence=None):
     """Refine each original interval independently; validate its exact partition."""
-    output, lineage = [], []
+    pieces, lineage = _refine_ordered(_ordered_blocks(blocks), cuts, ambiguous_cuts,
+                                      local_evidence=local_evidence)
+    return pieces, list(lineage)
+
+
+def _refine_ordered(blocks, cuts, ambiguous_cuts=(), *, local_evidence=None):
+    output = []
+    offsets = array("Q", [0])
     ambiguous_cuts = set(ambiguous_cuts)
-    for block in sorted(blocks, key=lambda b: (b.chrom, b.start, b.end, b.block_id)):
+    ambiguities = bytearray() if ambiguous_cuts else None
+    for block in blocks:
         points = sorted(
             {block.start, block.end}
             | {point for point in cuts.get(block.block_id, ()) if block.start < point < block.end}
@@ -85,30 +98,22 @@ def refine_blocks(blocks, cuts, ambiguous_cuts=(), *, local_evidence=None):
             block_id = (
                 block.block_id if len(points) == 2 else f"{block.block_id}.down.{start}-{end}"
             )
-            ambiguous = any((block.block_id, p) in ambiguous_cuts for p in (start, end))
+            ambiguous = ambiguities is not None and (
+                (block.block_id, start) in ambiguous_cuts or (block.block_id, end) in ambiguous_cuts
+            )
             classification, status = block.classification, block.mapping_status
             if local_evidence is not None:
                 classification, status = local_evidence.summarize(block, start, end)
-            piece = replace(
-                block,
-                block_id=block_id,
-                start=start,
-                end=end,
-                classification=classification,
-                mapping_status="ambiguous" if ambiguous else status,
-            )
+            if ambiguous:
+                status = "ambiguous"
+            if len(points) == 2 and (classification, status) == (block.classification, block.mapping_status):
+                piece = block
+            else:
+                piece = replace(block, block_id=block_id, start=start, end=end,
+                                classification=classification, mapping_status=status)
             pieces.append(piece)
-            lineage.append(
-                {
-                    "block_id": block_id,
-                    "original_block_id": block.block_id,
-                    "original_start": block.start,
-                    "original_end": block.end,
-                    "original_mapping_status": block.mapping_status,
-                    "original_classification": block.classification,
-                    "ambiguous_breakpoint": ambiguous,
-                }
-            )
+            if ambiguities is not None:
+                ambiguities.append(ambiguous)
         if (
             not pieces
             or pieces[0].start != block.start
@@ -118,9 +123,11 @@ def refine_blocks(blocks, cuts, ambiguous_cuts=(), *, local_evidence=None):
         ):
             raise ValueError(f"downward interval conservation failed: {block.block_id}")
         output.extend(pieces)
+        offsets.append(len(output))
     if len({b.block_id for b in output}) != len(output):
         raise ValueError("downward block ID collision")
-    return tuple(output), lineage
+    pieces = tuple(output)
+    return pieces, RefinedLineage(blocks, pieces, offsets, ambiguities)
 
 
 def _split_node_occurrences(rows, index):
@@ -664,6 +671,19 @@ def _write_json(path, value):
     return WrittenDigest(digest.hexdigest())
 
 
+def _write_lineage(path, lineage):
+    """Stream bounded batches with the existing canonical JSON whitespace."""
+    with hashed_text_writer(path) as (stream, digest):
+        rows = iter(lineage)
+        separator = "[\n"
+        while batch := list(islice(rows, 4096)):
+            encoded = json.dumps(batch, sort_keys=True, indent=2)
+            stream.write(separator + encoded[2:-2])
+            separator = ",\n"
+        stream.write("[]\n" if separator == "[\n" else "\n]\n")
+    return WrittenDigest(digest.hexdigest())
+
+
 def _memory_log(phase, *, started=None):
     log_memory_phase("finalization", phase, started=started)
 
@@ -913,14 +933,13 @@ def _refine_tree(tree_path, node_map_path, output, resume, compact_output, allow
                 structural = _structural_cuts(packages, cuts, cut_origins)
         _memory_log("closed boundary partitions")
         del seeds
-        refinements = {node: refine_blocks(package.blocks, cuts[node], local_evidence=evidence.get(node))
-                       for node, package in packages.items()}
-        coarse_refinements = None
-        if block_aware:
-            coarse_refinements = {
-                node: refine_blocks(package.blocks, structural[node], local_evidence=evidence[node])
-                for node, package in packages.items()
-            }
+        refinements = {}
+        coarse_refinements = {} if block_aware else None
+        for node, package in packages.items():
+            blocks = _ordered_blocks(package.blocks)
+            refinements[node] = _refine_ordered(blocks, cuts[node], local_evidence=evidence.get(node))
+            if block_aware:
+                coarse_refinements[node] = _refine_ordered(blocks, structural[node], local_evidence=evidence[node])
         del structural
         _memory_log("built fine and coarse refinements")
         root = plan.root.node_id
@@ -953,8 +972,8 @@ def _refine_tree(tree_path, node_map_path, output, resume, compact_output, allow
             writers.update(_occurrence_writers(prefix, inputs[node], pieces, lineage))
             if not compact_output:
                 writers[prefix + "breakpoints.json"] = lambda p, source=scratch / f"{node}.json": source.replace(p)
-            for name, value in (("lineage.json", lineage), ("statistics.json", stats)):
-                writers[prefix + name] = lambda p, value=value: _write_json(p, value)
+            writers[prefix + "lineage.json"] = lambda p, rows=lineage: _write_lineage(p, rows)
+            writers[prefix + "statistics.json"] = lambda p, value=stats: _write_json(p, value)
             if not compact_evidence:
                 for child in by_parent.get(node, ()):
                     child_pieces, child_lineage = refinements[child]

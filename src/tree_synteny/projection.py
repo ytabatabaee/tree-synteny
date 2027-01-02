@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from itertools import accumulate, groupby, pairwise
 from operator import attrgetter
 
+from .refined_lineage import original_block_ids
 from .utils import project_interval
 
 
@@ -122,8 +123,8 @@ class RefinedPieces:
 
     def __init__(self, pieces, lineage):
         self._tracks = defaultdict(list)
-        for piece, origin in zip(pieces, lineage, strict=True):
-            self._tracks[origin["original_block_id"], piece.chrom].append(piece)
+        for piece, original in zip(pieces, original_block_ids(lineage), strict=True):
+            self._tracks[original, piece.chrom].append(piece)
 
     def overlaps(self, block_id, chrom, start, end):
         if end <= start:

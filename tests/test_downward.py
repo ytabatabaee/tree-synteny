@@ -131,7 +131,8 @@ def test_edge_sources_replay_clipped_provenance_and_boundary_images(tmp_path):
             (0, 2, 0, 1, 60, 100, 0, 40, 1),
             (1, 0, 0, 2, 0, 100, 0, 100, 1),
         ])
-    pieces = [("parent", "p1"), ("child", "q1"), ("sibling", "q2")]
+    pieces = [NodeBlock(name, node, "chr1", 0, 100) for node, name in
+              (("parent", "p1"), ("child", "q1"), ("sibling", "q2"))]
     support = _support_rows(database, tuple(edges.values()), pieces, set(), None)
     assert [(r["fragment_id"], r["child_piece_id"], r["child_start"]) for r in support] == [
         ("alignment:80-100", "q1", 80), ("alignment:0-60", "q1", 40),

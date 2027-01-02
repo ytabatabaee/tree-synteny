@@ -10,13 +10,36 @@ from tree_synteny import downward, families, runner
 from tree_synteny.checkpoints import CheckpointError, read_checkpoint_manifest
 from tree_synteny.final_blocks import export_final_blocks
 from tree_synteny.finalization_edges import pack_edge
-from tree_synteny.models import EdgeMappingRun
+from tree_synteny.models import EdgeMappingRun, NodeBlock
 from tree_synteny.tree import build_traversal_plan
+
+
+@pytest.mark.parametrize("count", [0, 4100])
+def test_compact_lineage_streams_canonical_json(tmp_path, count):
+    originals = (NodeBlock("original", "parent", "chr-é", 0, count),) if count else ()
+    cuts = {"original": range(1, count)}
+    ambiguous = {("original", 27)}
+    pieces, lineage = downward._refine_ordered(originals, cuts, ambiguous)
+    rows = [{
+        "block_id": f"original.down.{index}-{index + 1}",
+        "original_block_id": "original",
+        "original_start": 0,
+        "original_end": count,
+        "original_mapping_status": "unique",
+        "original_classification": "leaf_seed",
+        "ambiguous_breakpoint": index in {26, 27},
+    } for index in range(count)]
+    assert len(pieces) == count
+    assert list(lineage.original_ids()) == ["original"] * count
+    legacy, compact = tmp_path / "legacy.json", tmp_path / "compact.json"
+    assert downward._write_lineage(compact, lineage) == downward._write_json(legacy, rows)
+    assert compact.read_bytes() == legacy.read_bytes()
 
 
 @pytest.mark.parametrize("second_start,expected", [(9, {(0, 1), (0, 2), (3, 4)}), (10, {(3, 4)})])
 def test_coarse_incidence_keeps_positive_overlap_and_skips_degree_one(second_start, expected):
-    keys = [("parent", "p"), ("a", "a"), ("b", "b"), ("parent", "other"), ("a", "other-a")]
+    blocks = [NodeBlock(name, node, "chr1", 0, 10) for node, name in
+              (("parent", "p"), ("a", "a"), ("b", "b"), ("parent", "other"), ("a", "other-a"))]
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.execute("CREATE TABLE support (parent, child, p0, p1, q0, q1, eligible)")
         connection.executemany("INSERT INTO support VALUES (?, ?, ?, ?, ?, ?, ?)", [
@@ -24,7 +47,7 @@ def test_coarse_incidence_keeps_positive_overlap_and_skips_degree_one(second_sta
         ])
         statements = []
         connection.set_trace_callback(statements.append)
-        assert families._accepted_coarse_links(connection, keys, range(5), set()) == expected
+        assert families._accepted_coarse_links(connection, blocks, range(5), set()) == expected
     incident = [sql for sql in statements if sql.startswith("INSERT OR IGNORE INTO incident")]
     assert len(incident) == 2
     assert all("VALUES (0," in sql for sql in incident)
